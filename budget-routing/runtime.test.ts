@@ -410,12 +410,16 @@ test("/budget reports a missing config instead of an empty table", async () => {
 
 // --- out-of-budget detection -------------------------------------------------------------------
 
+// The stated reset comes from the clock: the extension drops a refusal once that instant passes, so a
+// fixed date stops being a refusal at all.
+const nextUtcMonth = () => new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 1));
+
 const spendLimitError = (provider: string) => ({
 	role: "assistant",
 	provider,
 	stopReason: "error",
 	errorMessage:
-		'429 {"type":"error","error":{"type":"rate_limit_error","message":"You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC."}}',
+		`429 {"type":"error","error":{"type":"rate_limit_error","message":"You have reached your specified API usage limits. You will regain access on ${nextUtcMonth().toISOString().slice(0, 16).replace("T", " at ")} UTC."}}`,
 });
 
 test("a spend-limit error marks the provider out of budget and refuses its launches", async () => {
