@@ -3,7 +3,8 @@
 Pi extension for spend caps on the paid providers a session is billed on, several at once (GitHub
 Copilot, Anthropic, Mistral, a prepaid gateway such as Opper). Spend comes from Pi's session logs,
 from the provider's own usage API where one exists ([`seat`](#seat-figure) for Copilot,
-[`balance`](#wallet-figures) for a prepaid wallet, [`usage`](#request-counters) for a request counter),
+[`balance`](#wallet-figures) for a prepaid wallet, [`hetzner`](#hetzner-figure) for a Hetzner
+inference token, [`usage`](#request-counters) for a request counter),
 or from a hand-written `observed` figure.
 Behaviour then changes per provider by tier as its budget fills, and the model gets a priced route
 menu so it can move work to a cheaper route before it has to fall back to a local model.
@@ -59,6 +60,8 @@ Per provider entry:
 | `observed` | The provider's own usage figure, copied by hand: `creditsUsed`, `asOf` (ISO time you read it), `usdPerCredit` (default `0.01`). In-month replaces the meter as the baseline, and Pi spend since `asOf` is added on top |
 | `seat` | Copilot only. Fetches the figure instead of copying it. See [Seat figure](#seat-figure) |
 | `balance` | Prepaid wallets, currently `opper` only. Fetches the account balance and period spend. See [Wallet figures](#wallet-figures) |
+| `hetzner` | Hetzner Inference API. Opt-in block `{ refreshMinutes, projectTokenEnv }` or `{ refreshMinutes, projectToken }` that reads the inference token's month usage and cap from the Cloud API. See [Hetzner figure](#hetzner-figure) |
+| `usdPerEur` | USD per EUR, for a provider billed in EUR. The one conversion rate: the `hetzner` figure uses it, and so should the prices you enter in `models.json` |
 | `usage` | A request counter for a provider with no readable bill, e.g. a GCP project whose billing account is not visible here. Displayed only, never capped. See [Request counters](#request-counters) |
 
 A v1 file with a top-level `provider`, `monthlyCapUsd`, `observed` and `seat` still works: it reads as a
@@ -74,7 +77,8 @@ one-entry `providers` list. A file that carries both forms is rejected rather th
     { "provider": "github-copilot", "monthlyCapUsd": 150, "seat": { "refreshMinutes": 15 } },
     { "provider": "anthropic", "monthlyCapUsd": 60, "reset": "utc" },
     { "provider": "mistral", "reset": "utc" },
-    { "provider": "opper", "monthlyCapUsd": 8, "reset": "utc", "billing": "metered", "balance": { "refreshMinutes": 15 } }
+    { "provider": "opper", "monthlyCapUsd": 8, "reset": "utc", "billing": "metered", "balance": { "refreshMinutes": 15 } },
+    { "provider": "hetzner", "reset": "utc", "billing": "metered", "usdPerEur": 1.0827, "hetzner": { "refreshMinutes": 15, "projectTokenEnv": "HCLOUD_TOKEN" } }
   ]
 }
 ```
@@ -336,6 +340,80 @@ The key is sent to `api.opper.ai` and nowhere else, is never logged, and is neve
 file. Like the seat fetch, the provider name is matched literally: a provider you have renamed locally
 gets no wallet figure.
 
+## Hetzner figure
+
+Hetzner's Inference API bills per token against a monthly cap that lives on the Inference Token. Pi
+logs only what it sees, so spend from other tools or machines is invisible. Add a `hetzner` block to
+the provider entry to read the token's own numbers:
+
+```json
+{ "provider": "hetzner", "reset": "utc", "billing": "metered", "usdPerEur": 1.0827,
+  "hetzner": { "refreshMinutes": 15, "projectTokenEnv": "HCLOUD_TOKEN" } }
+```
+
+The block is opt-in: without it nothing is fetched, not even by `/budget-hetzner`. `{}` enables it with
+the defaults shown. The credential is a Hetzner Cloud project API token with read access, from the same
+project as the Inference Token, and a different credential from the `hit_` inference key. Two forms:
+
+- `projectTokenEnv` names an environment variable that holds the token. An unset default variable
+  (`HCLOUD_TOKEN`) means this machine never configured the token, and the meter fails open.
+- `projectToken` is the config value itself, resolved at fetch time in the same syntax models.json
+  documents for `apiKey`: `!command` runs through the shell and uses stdout, `$VAR` and `${VAR}`
+  interpolate the environment, `$$` and `$!` escape literals, the rest is literal. The command lives in
+  the config, the secret does not: a KeePassXC lookup keeps it out of the file. An explicit source that
+  yields nothing is cap unknown, never a silent fail-open.
+
+The two are alternatives; an entry with both is a config error.
+
+```json
+{ "provider": "hetzner", "reset": "utc", "billing": "metered", "usdPerEur": 1.0827,
+  "hetzner": { "refreshMinutes": 15,
+               "projectToken": "!python3 ~/.pi/agent/scripts/kpxc.py password 'keepassxc://by-path/Internet/<entry>'" } }
+```
+
+It fetches `GET https://api.hetzner.cloud/v1/inference_tokens`, follows the pagination, and picks the
+token whose `key_prefix` is a prefix of the inference key Pi holds for the provider
+(`modelRegistry.getApiKeyForProvider`). The project token goes to `api.hetzner.cloud` only. The inference
+key is never sent anywhere, and neither it nor the prefix appears in any message.
+
+| Field | Used for |
+|---|---|
+| `usage.net` | Month-to-date spend, excl. VAT like the Console. The baseline the meter starts from |
+| `usage.currency` | The live payload reports none; a set `usdPerEur` then declares EUR, `USD` is taken as is, anything else is an error |
+| `cost_cap` | The token's monthly cap, a decimal string or null. It is a ceiling the provider enforces, so it caps like a wallet's spend limit. `"0"` is a cap of zero, not "no cap" |
+
+**The cap.** The lowest of `monthlyCapUsd` and `cost_cap` is the cap. A token with no `cost_cap` and an
+entry with no `monthlyCapUsd` is tracked and never tiered. The footer reads `hetzner 12%` once a figure
+runs, and `hetzner ~12%` while it is Pi's logs alone. The figure column of `/budget` reads
+`live (hetzner)`. The figure is stamped with the fetch time because the payload has no snapshot time,
+and the month is taken around it in the entry's `reset` zone. Whether the token usage resets at 00:00 UTC
+is not documented by Hetzner; `utc` is an assumption to check against the Console.
+
+**When it is read.** On session start and after each agent run, at most every `refreshMinutes`, and
+also before an agent run when the figure is older than that, so a session on a Hetzner model does not turn
+cap-unknown in the middle of a long run. A figure is used for four `refreshMinutes`. Around the month
+change `validUntilMs` can pass before the next fetch, which reads as cap unknown for that gap.
+
+**Failure rules.** The spend lives on the token and is shared with non-Pi use, so an unreadable figure
+is not a small error:
+
+- The default variable `HCLOUD_TOKEN` is unset or empty: no fetch is attempted, one notice says so, and
+  the local meter keeps running. A machine that never set the token up is not unreadable.
+- A non-default `projectTokenEnv` that is unset, a `projectToken` whose variable is unset, whose command
+  fails or produces no output, a failed fetch, a rejected token (401/403), a key that is not a `hit_`
+  key, no token or several tokens matching the key, a currency other than EUR or USD, and a figure that
+  aged out all leave the cap unknown: the footer reads `hetzner ? cap unknown`, and launches that would
+  spend it are refused. The reason is in the figure column of `/budget`, for example
+  `HCLOUD_TOKEN is from a different project than the inference key`.
+
+**Cap exhaustion.** A token at its cap answers 429 without `Retry-After`, the same status a rate limit
+uses, and the error text is not stable, so `classifyExhaustion` is not extended for it. Instead an
+assistant error that mentions 429 on a provider with a `hetzner` block forces a figure refresh (at most
+once a minute), and the figure decides: usage at or above the cap diverts. A fresh figure below the cap
+also clears a remembered refusal that is older than it.
+
+`/budget-hetzner` forces a fetch and prints the token name, usage, cap and currency.
+
 ## Request counters
 
 A provider can bill you in a way you cannot read from this machine: the project that carries the key may
@@ -379,23 +457,25 @@ node --test budget.test.ts runtime.test.ts   # or: npm test
 npm run typecheck                            # after npm install
 ```
 
-`budget.test.ts` covers the pure logic. `runtime.test.ts` drives `index.ts` against a fake pi and a
+`budget.test.ts` covers the pure logic, including the Hetzner tokens payload, key-prefix matching and
+currency conversion. `runtime.test.ts` drives `index.ts` against a fake pi and a
 throwaway agent directory built by `PI_BUDGET_ROUTING_AGENT_DIR`: a known session log, a config, and
 `settings.json` with agent overrides, so tiers and table numbers are exact instead of whatever this
-machine happens to have logged.
+machine happens to have logged. The Opper, Copilot and Hetzner fetches run against a stubbed `fetch`,
+routed by URL for Hetzner so pagination is exercised.
 
 ## Limitations
 
 - Spend is Pi's estimate at API list prices, not the invoice. Without a current provider figure (from
-  `seat`, from `balance`, or from a hand-written `observed`) the meter sees only this machine's logs, so
+  `seat`, from `balance`, from `hetzner`, or from a hand-written `observed`) the meter sees only this machine's logs, so
   usage on other machines or in the IDE is missed and the estimate can read low. A gateway that bills at
   provider rates with no markup, like Opper, is metered exactly once its models carry prices.
-- Copilot and Opper have figures the extension can fetch. Anthropic's cost report needs an admin API key
+- Copilot, Opper and Hetzner have figures the extension can fetch. Anthropic's cost report needs an admin API key
   (`sk-ant-admin-...`), which is a separate credential from the one Pi uses, and Mistral's billing API
   is Enterprise-only. For those two, hand-writing `observed` is the only way to count non-Pi usage.
 - A provider entry without `monthlyCapUsd` is priced and reported but never tiered, so it never nudges,
   compacts, or refuses anything. For a wallet provider that also means: while its balance fetch is
-  failing there is no ceiling at all.
+  failing there is no ceiling at all. A Hetzner token with no `cost_cap` behaves the same way.
 - Subagent child sessions are counted from their own session files. Transcripts under
   `subagent-artifacts/` are skipped because they duplicate those files.
 - `enforce` sees top-level `subagent` launches and `tasks` arrays only. Launches inside workflow scripts

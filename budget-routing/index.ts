@@ -32,8 +32,10 @@ import {
 	DEFAULT_BALANCE,
 	DEFAULT_SEAT,
 	figureUsable,
+	hetznerLiveFigure,
 	loadConfig,
 	menuModelRefs,
+	pickHetznerToken,
 	monthSpendAll,
 	monthStartMs,
 	seatLiveFigure,
@@ -66,6 +68,7 @@ import {
 import { fetchGcpQuotaUsage } from "./usage.ts";
 import { fetchCopilotSeat, isCopilotProvider } from "./seat.ts";
 import { fetchOpperBalance, isOpperProvider } from "./balance.ts";
+import { fetchHetznerTokens, resolveProjectToken } from "./hetzner.ts";
 import { resolveGitHubToken } from "./credential.ts";
 
 const AGENT_DIR = process.env.PI_BUDGET_ROUTING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
@@ -83,6 +86,15 @@ interface Snapshot {
 	skipped: string[];
 }
 
+interface HetznerRefreshOptions {
+	/** Fetch regardless of age. */
+	force?: boolean;
+	/** Replaces the entry's refresh interval as the minimum age. */
+	minGapMs?: number;
+	/** Only this provider. */
+	provider?: string;
+}
+
 interface FigureResult {
 	ok: boolean;
 	figure?: LiveFigure;
@@ -97,6 +109,9 @@ let cache: { at: number; key: string; spend: Map<string, MonthSpend> } | undefin
 const liveFigures = new Map<string, LiveFigure>();
 const seatFetchMs = new Map<string, number>();
 const balanceFetchMs = new Map<string, number>();
+const hetznerFetchMs = new Map<string, number>();
+/** A forced refresh after a 429 waits at least this long since the last fetch. */
+const HETZNER_FORCED_MIN_GAP_MS = 60_000;
 const usageFigures = new Map<string, UsageCounter>();
 const usageFetchMs = new Map<string, number>();
 
@@ -196,6 +211,7 @@ export default function (pi: ExtensionAPI) {
 	const compacted = new Map<string, boolean>();
 	let seatInFlight: Promise<FigureResult[]> | undefined;
 	let balanceInFlight: Promise<FigureResult[]> | undefined;
+	let hetznerInFlight: Promise<FigureResult[]> | undefined;
 	let usageInFlight: Promise<FigureResult[]> | undefined;
 	const activeStatusKeys = new Set<string>();
 
@@ -376,6 +392,85 @@ export default function (pi: ExtensionAPI) {
 		return out;
 	}
 
+	/** Hetzner token figures fetch at most once at a time, separately from the other figures. */
+	function refreshHetzner(ctx: ExtensionContext, opts: HetznerRefreshOptions = {}): Promise<FigureResult[]> {
+		if (hetznerInFlight) return hetznerInFlight;
+		hetznerInFlight = doRefreshHetzner(ctx, opts).finally(() => {
+			hetznerInFlight = undefined;
+		});
+		return hetznerInFlight;
+	}
+
+	/**
+	 * Refreshes every provider whose entry has a `hetzner` block. Without the block nothing is fetched,
+	 * not even on a forced refresh. An unset default variable means this machine never configured the
+	 * token: the local meter keeps running. An unset non-default variable, a failed fetch and a
+	 * configuration error leave the cap unknown.
+	 */
+	async function doRefreshHetzner(ctx: ExtensionContext, opts: HetznerRefreshOptions): Promise<FigureResult[]> {
+		if (!existsSync(CONFIG_PATH)) return [{ ok: false, note: "no config file" }];
+		let cfg: BudgetConfig;
+		try {
+			cfg = await loadConfig(CONFIG_PATH);
+		} catch (err) {
+			return [{ ok: false, note: (err as Error).message }];
+		}
+		const out: FigureResult[] = [];
+		const known = knownProviders(ctx, cfg);
+		for (const pb of cfg.providers) {
+			if (!pb.hetzner || !known.has(pb.provider)) continue;
+			if (opts.provider !== undefined && opts.provider !== pb.provider) continue;
+			const hz = pb.hetzner;
+			const age = Date.now() - (hetznerFetchMs.get(pb.provider) ?? 0);
+			if (!opts.force && age < (opts.minGapMs ?? hz.refreshMinutes * 60_000)) {
+				out.push({ ok: true, note: "figure is fresh" });
+				continue;
+			}
+			const resolved = resolveProjectToken(hz);
+			if (!resolved.ok) {
+				if (resolved.failOpen) {
+					// Never configured here: the local meter stays the figure.
+					notifyOnce(ctx, `hetzner-token:${pb.provider}`, `${resolved.why}, so the ${pb.provider} usage is metered from Pi's logs only`, "info");
+					out.push({ ok: false, note: `${pb.provider}: ${resolved.why}, no figure fetched` });
+				} else {
+					figureErrors.set(pb.provider, resolved.why);
+					notifyOnce(ctx, `hetzner-token:${pb.provider}`, `${pb.provider} figure unreadable: ${resolved.why}`);
+					out.push({ ok: false, note: `${pb.provider}: ${resolved.why}` });
+				}
+				continue;
+			}
+			const projectToken = resolved.token;
+			const key = await ctx.modelRegistry.getApiKeyForProvider(pb.provider);
+			if (!key) {
+				figureErrors.set(pb.provider, `no API key for ${pb.provider}`);
+				notifyOnce(ctx, `hetzner-key:${pb.provider}`, `no API key for ${pb.provider}, so its usage is not tracked`);
+				out.push({ ok: false, note: `no API key for ${pb.provider}` });
+				continue;
+			}
+			// Recorded before the fetch, so a dead endpoint is not retried on every settle.
+			hetznerFetchMs.set(pb.provider, Date.now());
+			let live: LiveFigure;
+			try {
+				const source = hz.projectToken !== undefined ? "the projectToken command" : hz.projectTokenEnv;
+				const token = pickHetznerToken(await fetchHetznerTokens(projectToken), key, source);
+				live = hetznerLiveFigure(token, { usdPerEur: pb.usdPerEur, reset: pb.reset, refreshMinutes: hz.refreshMinutes });
+			} catch (err) {
+				figureErrors.set(pb.provider, (err as Error).message);
+				notifyOnce(ctx, `hetzner-fetch:${pb.provider}`, `${pb.provider} refresh failed: ${(err as Error).message}`);
+				out.push({ ok: false, note: (err as Error).message });
+				continue;
+			}
+			liveFigures.set(pb.provider, live);
+			figureErrors.delete(pb.provider);
+			cache = undefined;
+			// A refusal remembered from a failed call should not outlive the provider saying it is fine.
+			const previous = exhausted.get(pb.provider);
+			if ((live.limitUsd === undefined || live.spendUsd < live.limitUsd) && previous && previous.atMs <= live.asOfMs) exhausted.delete(pb.provider);
+			out.push({ ok: true, figure: live, note: `${pb.provider}: ${live.detail}` });
+		}
+		return out;
+	}
+
 	/** Counters fetch at most once at a time, separately from the money figures. */
 	function refreshUsage(ctx: ExtensionContext, force = false): Promise<FigureResult[]> {
 		if (usageInFlight) return usageInFlight;
@@ -465,7 +560,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		announced.clear();
 		compacted.clear();
-		void Promise.all([refreshSeats(ctx), refreshBalances(ctx), refreshUsage(ctx)])
+		void Promise.all([refreshSeats(ctx), refreshBalances(ctx), refreshHetzner(ctx), refreshUsage(ctx)])
 			.then(() => refreshStatus(ctx))
 			.catch(() => undefined);
 	});
@@ -544,6 +639,16 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	pi.registerCommand("budget-hetzner", {
+		description: "Fetch the Hetzner inference token usage and cap now and report them",
+		handler: async (_args, ctx) => {
+			const results = await refreshHetzner(ctx, { force: true });
+			const usable = results.filter((r) => r.note !== undefined);
+			ctx.ui.notify(usable.map((r) => `${r.ok ? "ok" : "failed"}: ${r.note}`).join(" | ") || "no hetzner block configured", usable.some((r) => r.ok) ? "info" : "warning");
+			await refreshStatus(ctx);
+		},
+	});
+
 	pi.registerCommand("budget-usage", {
 		description: "Fetch the provider-side request counters now and report them",
 		handler: async (_args, ctx) => {
@@ -578,6 +683,9 @@ export default function (pi: ExtensionAPI) {
 
 	// Nudge the model with the quantized state, and offer the main-session switch at divert.
 	pi.on("before_agent_start", async (event, ctx) => {
+		// The session model can be the Hetzner one itself, and a long run must not turn its cap unknown
+		// mid-run, so an aging figure is renewed here instead of waiting for the next settle.
+		await refreshHetzner(ctx).catch(() => undefined);
 		const snap = await safeSnapshot(ctx);
 		updateStatus(ctx, snap);
 		if (!snap) return;
@@ -593,7 +701,8 @@ export default function (pi: ExtensionAPI) {
 			if (s.tier !== "ok") {
 				const severity = s.tier === "nudge" ? "info" : "warning";
 				// Keyed on the cap too: a top-up raises it, and draining twice in one month is two news items.
-				notifyOnce(ctx, `${s.tier}:${s.provider}:${s.capUsd ?? month}`, `${s.provider} budget at ${s.pct}% (${s.tier})`, severity);
+				const state = s.capUnknown ? `${s.provider} cap unknown` : `${s.provider} budget at ${s.pct}%`;
+				notifyOnce(ctx, `${s.tier}:${s.provider}:${s.capUsd ?? month}`, `${state} (${s.tier})`, severity);
 			}
 		}
 
@@ -608,8 +717,12 @@ export default function (pi: ExtensionAPI) {
 			const t = snap.cfg.localModel;
 			// One offer per state rather than one per prompt: while a provider stays over its cap the
 			// confirm would otherwise interrupt every message. A top-up or a reset changes the key.
-			const offerKey = `switch-offer:${mine.provider}:${mine.capUsd ?? month}:${mine.exhausted ? "blocked" : "cap"}`;
-			const state = mine.exhausted ? `${mine.provider} is out of budget (${mine.exhausted.reason})` : `${mine.provider} is at ${mine.pct}% of its cap`;
+			const offerKey = `switch-offer:${mine.provider}:${mine.capUsd ?? month}:${mine.exhausted ? "blocked" : mine.capUnknown ? "unknown" : "cap"}`;
+			const state = mine.exhausted
+				? `${mine.provider} is out of budget (${mine.exhausted.reason})`
+				: mine.capUnknown
+					? `${mine.provider}'s cap could not be read`
+					: `${mine.provider} is at ${mine.pct}% of its cap`;
 			const ok =
 				!announced.has(offerKey) &&
 				(await ctx.ui.confirm(
@@ -662,6 +775,13 @@ export default function (pi: ExtensionAPI) {
 			if (exhausted.delete(m.provider)) void refreshStatus(ctx);
 			return;
 		}
+		// A Hetzner token at its cap answers 429 without saying why, and a rate limit answers the same.
+		// The token's own figure decides which one it was, so the status code only triggers a fetch.
+		if (/\b429\b/.test(m.errorMessage ?? "")) {
+			void refreshHetzner(ctx, { provider: m.provider, minGapMs: HETZNER_FORCED_MIN_GAP_MS })
+				.then(() => refreshStatus(ctx))
+				.catch(() => undefined);
+		}
 		const hit = classifyExhaustion(m.errorMessage ?? "");
 		if (!hit) return;
 		const previous = exhausted.get(m.provider);
@@ -676,7 +796,7 @@ export default function (pi: ExtensionAPI) {
 	// Keep the fetched figures current between runs. Off the critical path: the next turn sees it
 	// because currentSnapshot() re-reads the config file.
 	pi.on("agent_settled", async (_event, ctx) => {
-		void Promise.all([refreshSeats(ctx), refreshBalances(ctx), refreshUsage(ctx)])
+		void Promise.all([refreshSeats(ctx), refreshBalances(ctx), refreshHetzner(ctx), refreshUsage(ctx)])
 			.then(() => refreshStatus(ctx))
 			.catch(() => undefined);
 	});

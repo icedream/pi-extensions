@@ -41,6 +41,9 @@ const MODELS = [
 	{ provider: "opper", id: "aws/claude-sonnet-5-5", cost: { input: 2.2, output: 11, cacheRead: 0.25, cacheWrite: 2.75 }, contextWindow: 1_000_000 },
 	{ provider: "mistral", id: "magistral-medium-latest", cost: { input: 2, output: 5, cacheRead: 0, cacheWrite: 0.6 }, contextWindow: 128_000 },
 	{ provider: "anthropic", id: "claude-sonnet-5-5", cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, contextWindow: 1_000_000 },
+	{ provider: "hetzner", id: "z-ai/glm-5.3-flash", cost: { input: 0.108, output: 0.433, cacheRead: 0.027, cacheWrite: 0 }, contextWindow: 1_048_576 },
+	{ provider: "hetzner", id: "BAAI/bge-m3", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_048_576 },
+	{ provider: "hetzner", id: "baai/bge-m3", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_048_576 },
 	{ provider: "strata", id: "local", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 393_216 },
 ];
 
@@ -48,7 +51,7 @@ const MODELS = [
  * Providers Pi can authenticate to here. A `discoverModels` provider whose catalog has not loaded yet
  * is in this list and in no model list, which is still its machine.
  */
-const AUTH_CONFIGURED = ["github-copilot", "anthropic", "mistral", "opper", "strata", "litellm"];
+const AUTH_CONFIGURED = ["github-copilot", "anthropic", "mistral", "opper", "hetzner", "strata", "litellm"];
 
 interface Trace {
 	notices: string[];
@@ -685,5 +688,363 @@ test("a failing balance fetch is attempted once, not on every settle", async () 
 		assert.equal(trace.notices.filter((n) => /balance refresh failed/.test(n)).length, 1);
 	} finally {
 		restore();
+	}
+});
+
+const HZ_KEY = "hit_0123456789abcdef0123456789abcdef";
+const HZ_PROJECT_TOKEN = "project-token-fixture";
+
+function hzToken(over: Record<string, unknown> = {}) {
+	// The live payload shape: usage has no currency, so the entry's usdPerEur resolves it to EUR.
+	return { id: 7, name: "pi-main", key_prefix: "hit_0123", usage: { net: "10.00", gross: "11.90" }, cost_cap: "100.00", ...over };
+}
+
+/** Two pages, the matching token on the second, so a stub that ignores pagination fails the test. */
+function hzPages(over: Record<string, unknown> = {}) {
+	return [
+		{ inference_tokens: [hzToken({ id: 1, name: "other", key_prefix: "hit_ffff" })], meta: { pagination: { page: 1, next_page: 2 } } },
+		{ inference_tokens: [hzToken(over)], meta: { pagination: { page: 2, next_page: null } } },
+	];
+}
+
+/**
+ * The throwaway agent directory with a Hetzner inference provider and a URL-routed fetch stub for
+ * api.hetzner.cloud, so the token path runs end to end without a network.
+ */
+async function loadHetzner(opts: {
+	pages?: unknown[];
+	status?: number;
+	projectToken?: string | null;
+	tokenEnv?: string;
+	hetznerBlock?: Record<string, unknown> | null;
+	key?: string | null;
+	sessionProvider?: string;
+	onFetch?: (url: string, auth: string | null) => void;
+} = {}) {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "budget-hetzner-"));
+	const now = Date.now();
+	await fs.mkdir(path.join(dir, "sessions", "proj"), { recursive: true });
+	// Logged before the fetch, so the live figure's asOf is after it and the tail adds nothing.
+	await fs.writeFile(path.join(dir, "sessions", "proj", "current.jsonl"), line("hetzner", now - 5 * 60_000, 0.01, "z-ai/glm-5.3-flash", 400, 9_000) + "\n");
+	const entry: Record<string, unknown> = { provider: "hetzner", reset: "utc", billing: "metered", usdPerEur: 1.0827 };
+	if (opts.hetznerBlock !== null) entry.hetzner = opts.hetznerBlock ?? { refreshMinutes: 15, ...(opts.tokenEnv ? { projectTokenEnv: opts.tokenEnv } : {}) };
+	const config = {
+		localModel: { provider: "strata", modelId: "local", subagentRef: "strata/local" },
+		localSubagents: ["scout"],
+		thresholds: { nudge: 0.7, warn: 0.8, prepare: 0.95, divert: 1 },
+		enforce: "reject",
+		advisory: { models: ["hetzner/z-ai/glm-5.3-flash", "hetzner/BAAI/bge-m3"], maxModels: 8 },
+		providers: [entry],
+	};
+	await fs.writeFile(path.join(dir, "budget-routing.json"), JSON.stringify(config));
+	await fs.writeFile(path.join(dir, "settings.json"), JSON.stringify(SETTINGS));
+	process.env.PI_BUDGET_ROUTING_AGENT_DIR = dir;
+	process.env.PI_BUDGET_ROUTING_CONFIG = path.join(dir, "budget-routing.json");
+	const envName = opts.tokenEnv ?? "HCLOUD_TOKEN";
+	const priorEnv = process.env[envName];
+	if (opts.projectToken === null) delete process.env[envName];
+	else process.env[envName] = opts.projectToken ?? HZ_PROJECT_TOKEN;
+	const mod = await import(`./index.ts?hetznerdir=${encodeURIComponent(dir)}`);
+	const pi = fakePi();
+	mod.default(pi as never);
+
+	const pages = opts.pages ?? hzPages();
+	const realFetch = globalThis.fetch;
+	const urls: string[] = [];
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = String(input);
+		urls.push(url);
+		opts.onFetch?.(url, new Headers(init?.headers).get("authorization"));
+		const u = new URL(url);
+		if (u.origin !== "https://api.hetzner.cloud" || u.pathname !== "/v1/inference_tokens") return new Response("unexpected", { status: 404 });
+		if (opts.status !== undefined) return new Response("nope", { status: opts.status });
+		const page = Number(u.searchParams.get("page") ?? "1");
+		return new Response(JSON.stringify(pages[page - 1] ?? { inference_tokens: [] }), { status: 200 });
+	}) as typeof fetch;
+
+	const trace = newTrace();
+	const ctx = fakeCtx(trace, opts.sessionProvider ?? "hetzner");
+	(ctx.modelRegistry as Record<string, unknown>).getApiKeyForProvider = async () => (opts.key === null ? undefined : (opts.key ?? HZ_KEY));
+	await pi.handlers.get("session_start")?.[0]({}, ctx);
+	return {
+		pi,
+		ctx,
+		trace,
+		urls,
+		envName,
+		restore: () => {
+			globalThis.fetch = realFetch;
+			if (priorEnv === undefined) delete process.env[envName];
+			else process.env[envName] = priorEnv;
+		},
+	};
+}
+
+async function runCommand(pi: FakePi, name: string, args: string, ctx: ReturnType<typeof fakeCtx>, trace: Trace): Promise<string> {
+	const before = trace.notices.length;
+	await (pi.commands.get(name) as { handler: Handler }).handler(args, ctx);
+	return trace.notices.slice(before).join("\n");
+}
+
+test("a hetzner token figure sets the cap across two pages, converts EUR, and shows in every surface", async () => {
+	const seen: Array<[string, string | null]> = [];
+	const { pi, ctx, trace, urls, restore } = await loadHetzner({ onFetch: (u, a) => seen.push([u, a]) });
+	try {
+		// 10 EUR * 1.0827 of a 100 EUR cap: 10%, and no `~` because it is the provider's number.
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner 10%"), "hetzner 10%");
+		assert.equal(urls.length, 2);
+		assert.ok(urls[1].includes("page=2"), urls[1]);
+		// The project token goes to the Cloud API host only, as a bearer; the inference key goes nowhere.
+		assert.ok(seen.every(([, auth]) => auth === `Bearer ${HZ_PROJECT_TOKEN}`));
+		assert.ok(urls.every((u) => !u.includes(HZ_KEY)));
+
+		const table = await runBudget(pi, "", trace);
+		assert.match(table, /live \(hetzner\)/);
+		assert.match(table, /\$108\.27/);
+		// The priced route table carries the hetzner rows, the embedding ids included.
+		assert.match(table, /hetzner\/z-ai\/glm-5\.3-flash +metered +0\.108\/0\.433 +0\.027\/0/);
+		assert.match(table, /hetzner\/BAAI\/bge-m3 +metered +-/);
+
+		const report = await runBudget(pi, "hetzner", trace);
+		assert.match(report, /hetzner: metered, cap \$108\.27, 10% used/);
+		assert.doesNotMatch(report, /account balance/);
+
+		const cmd = await runCommand(pi, "budget-hetzner", "", ctx, trace);
+		assert.match(cmd, /ok: hetzner: pi-main: 10\.00 EUR used this month \(net\), cap 100\.00 EUR/);
+		assert.ok(!cmd.includes("hit_") && !cmd.includes(HZ_PROJECT_TOKEN), cmd);
+	} finally {
+		restore();
+	}
+});
+
+test("a token without a cap is tracked and never tiered", async () => {
+	const { trace, restore } = await loadHetzner({ pages: hzPages({ cost_cap: null }) });
+	try {
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner $10.83"), "hetzner $10.83");
+	} finally {
+		restore();
+	}
+});
+
+test("with the default token variable unset nothing is fetched, the meter stays, and it says so once", async () => {
+	let calls = 0;
+	const { pi, ctx, trace, restore } = await loadHetzner({ projectToken: null, onFetch: () => calls++ });
+	try {
+		await pi.handlers.get("agent_settled")?.[0]({}, ctx);
+		await new Promise((r) => setTimeout(r, 50));
+		assert.equal(calls, 0);
+		assert.equal(trace.notices.filter((n) => /HCLOUD_TOKEN is not set/.test(n)).length, 1);
+		// Fail open: the local tally is still the figure, not an unreadable cap.
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner $0.01"), "hetzner $0.01");
+		assert.match(await runCommand(pi, "budget-hetzner", "", ctx, trace), /failed: hetzner: HCLOUD_TOKEN is not set/);
+	} finally {
+		restore();
+	}
+});
+
+test("a configured non-default token variable that is unset leaves the cap unknown", async () => {
+	const { pi, ctx, trace, restore } = await loadHetzner({ tokenEnv: "BUDGET_TEST_HZ_TOKEN", projectToken: null });
+	try {
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner ? cap unknown"), "hetzner ? cap unknown");
+		assert.match(await runBudget(pi, "", trace), /figure unreadable: BUDGET_TEST_HZ_TOKEN is not set/);
+		const blocked = await pi.handlers.get("tool_call")?.[0]({ toolName: "subagent", toolCallId: "h1", input: { agent: "worker", task: "x", model: "hetzner/z-ai/glm-5.3-flash" } }, ctx);
+		assert.equal(blocked?.block, true);
+		assert.match(blocked?.reason, /unable to read the cap on hetzner \(cap unreadable\)/);
+	} finally {
+		restore();
+	}
+});
+
+test("no hetzner block means no fetch, even on the forced command", async () => {
+	let calls = 0;
+	const { pi, ctx, trace, restore } = await loadHetzner({ hetznerBlock: null, onFetch: () => calls++ });
+	try {
+		assert.equal(await runCommand(pi, "budget-hetzner", "", ctx, trace), "no hetzner block configured");
+		assert.equal(calls, 0);
+	} finally {
+		restore();
+	}
+});
+
+test("permanent configuration errors are distinct, divert, and never print the key or the prefix", async () => {
+	const cases: Array<[string, Parameters<typeof loadHetzner>[0], RegExp]> = [
+		["wrong project", { pages: [{ inference_tokens: [hzToken({ key_prefix: "hit_aaaa" })], meta: {} }] }, /HCLOUD_TOKEN is from a different project than the inference key/],
+		["ambiguous", { pages: [{ inference_tokens: [hzToken(), hzToken({ id: 9 })], meta: {} }] }, /2 inference tokens .* ambiguous/],
+		["not a hit_ key", { key: "sk-live-0123456789abcdef" }, /not a Hetzner inference key/],
+		["rejected token", { status: 401 }, /rejected the project API token \(HTTP 401\)/],
+		["other currency", { pages: hzPages({ usage: { net: "10.00", currency: "CHF" } }) }, /only EUR and USD are converted/],
+		["no key", { key: null }, /no API key for hetzner/],
+	];
+	for (const [label, opts, want] of cases) {
+		const { pi, trace, restore } = await loadHetzner(opts);
+		try {
+			assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner ? cap unknown"), "hetzner ? cap unknown", label);
+			assert.match(await runBudget(pi, "", trace), want, label);
+			const all = [...trace.notices, await runBudget(pi, "", trace)].join("\n");
+			assert.ok(!all.includes("hit_0123") && !all.includes(HZ_KEY) && !all.includes(HZ_PROJECT_TOKEN), `${label}: ${all}`);
+		} finally {
+			restore();
+		}
+	}
+});
+
+test("a divert offer for an unreadable cap says so instead of printing an undefined percentage", async () => {
+	const { pi, ctx, trace, restore } = await loadHetzner({ status: 401 });
+	try {
+		await statusEventually(trace, "budget-routing/hetzner", "hetzner ? cap unknown");
+		await pi.handlers.get("before_agent_start")?.[0]({ systemPromptOptions: {} }, ctx);
+		assert.equal(trace.confirms.length, 1);
+		assert.match(trace.confirms[0], /hetzner's cap could not be read/);
+		assert.doesNotMatch(trace.confirms[0], /undefined/);
+		assert.ok(trace.notices.every((n) => !/undefined/.test(n)), trace.notices.join("\n"));
+	} finally {
+		restore();
+	}
+});
+
+test("a 429 on a hetzner call forces a throttled figure refresh, and the figure decides the tier", async () => {
+	let calls = 0;
+	// Not set at session start, so nothing was fetched and the throttle window is open.
+	const { pi, ctx, trace, envName, restore } = await loadHetzner({ projectToken: null, pages: hzPages({ usage: { net: "100.00", currency: "EUR" } }), onFetch: () => calls++ });
+	try {
+		// session_start's refresh runs off the handler; let it see the unset variable first.
+		await new Promise((r) => setTimeout(r, 50));
+		process.env[envName] = HZ_PROJECT_TOKEN;
+		const messageEnd = pi.handlers.get("message_end")?.[0];
+		// Another provider's 429 is not this provider's business.
+		await messageEnd?.({ message: { role: "assistant", provider: "mistral", stopReason: "error", errorMessage: "429 Too Many Requests" } }, ctx);
+		await new Promise((r) => setTimeout(r, 50));
+		assert.equal(calls, 0);
+
+		await messageEnd?.({ message: { role: "assistant", provider: "hetzner", stopReason: "error", errorMessage: "429 Too Many Requests" } }, ctx);
+		// Usage at the cap diverts through the figure, with no refusal text classified at all.
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner 100% over"), "hetzner 100% over");
+		assert.equal(calls, 2);
+		const blocked = await pi.handlers.get("tool_call")?.[0]({ toolName: "subagent", toolCallId: "h2", input: { agent: "worker", task: "x", model: "hetzner/z-ai/glm-5.3-flash" } }, ctx);
+		assert.equal(blocked?.block, true);
+		assert.match(blocked?.reason, /over the monthly cap on hetzner/);
+
+		// A second 429 inside the throttle window does not fetch again.
+		await messageEnd?.({ message: { role: "assistant", provider: "hetzner", stopReason: "error", errorMessage: "429 Too Many Requests" } }, ctx);
+		await new Promise((r) => setTimeout(r, 50));
+		assert.equal(calls, 2);
+	} finally {
+		restore();
+	}
+});
+
+// Every scenario mutates the stubbed payload between fetches, so the next forced fetch re-reads the
+// cap the way a Console change arrives: lowered, removed, a lower cap pushing the token over, raised back.
+test("a changed cap on the provider side is picked up by the next fetch", async () => {
+	const pages = hzPages();
+	const { pi, ctx, trace, restore } = await loadHetzner({ pages });
+	try {
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner 10%"), "hetzner 10%");
+		pages[1] = { inference_tokens: [hzToken({ cost_cap: "50.00" })], meta: { pagination: { page: 2, next_page: null } } };
+		assert.match(await runCommand(pi, "budget-hetzner", "", ctx, trace), /^ok:/);
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner 20%"), "hetzner 20%");
+		pages[1] = { inference_tokens: [hzToken({ cost_cap: null })], meta: { pagination: { page: 2, next_page: null } } };
+		assert.match(await runCommand(pi, "budget-hetzner", "", ctx, trace), /^ok:/);
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner $10.83"), "hetzner $10.83");
+		pages[1] = { inference_tokens: [hzToken({ cost_cap: "5.00" })], meta: { pagination: { page: 2, next_page: null } } };
+		assert.match(await runCommand(pi, "budget-hetzner", "", ctx, trace), /^ok:/);
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner 200% over"), "hetzner 200% over");
+		pages[1] = { inference_tokens: [hzToken({ cost_cap: "100.00" })], meta: { pagination: { page: 2, next_page: null } } };
+		assert.match(await runCommand(pi, "budget-hetzner", "", ctx, trace), /^ok:/);
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner 10%"), "hetzner 10%");
+	} finally {
+		restore();
+	}
+});
+
+test("a 429 does not mark any provider out of budget by itself", async () => {
+	const { pi, ctx, trace, restore } = await loadHetzner();
+	try {
+		await statusEventually(trace, "budget-routing/hetzner", "hetzner 10%");
+		await pi.handlers.get("message_end")?.[0]({ message: { role: "assistant", provider: "hetzner", stopReason: "error", errorMessage: "429 Too Many Requests" } }, ctx);
+		await new Promise((r) => setTimeout(r, 50));
+		assert.equal(trace.statuses.get("budget-routing/hetzner"), "hetzner 10%");
+	} finally {
+		restore();
+	}
+});
+
+test("a fresh figure under the cap clears a remembered refusal that is older than it", async () => {
+	const { pi, ctx, trace, restore } = await loadHetzner();
+	try {
+		await statusEventually(trace, "budget-routing/hetzner", "hetzner 10%");
+		await pi.handlers.get("message_end")?.[0]({ message: { role: "assistant", provider: "hetzner", stopReason: "error", errorMessage: "credit balance is too low" } }, ctx);
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner out of budget"), "hetzner out of budget");
+		// The refusal is not newer than the next figure, which says there is room.
+		await new Promise((r) => setTimeout(r, 5));
+		assert.match(await runCommand(pi, "budget-hetzner", "", ctx, trace), /^ok:/);
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner 10%"), "hetzner 10%");
+	} finally {
+		restore();
+	}
+});
+
+test("a refusal stays when the fresh figure is at the cap", async () => {
+	const { pi, ctx, trace, restore } = await loadHetzner({ pages: hzPages({ usage: { net: "100.00", currency: "EUR" } }) });
+	try {
+		await pi.handlers.get("message_end")?.[0]({ message: { role: "assistant", provider: "hetzner", stopReason: "error", errorMessage: "credit balance is too low" } }, ctx);
+		await new Promise((r) => setTimeout(r, 5));
+		await runCommand(pi, "budget-hetzner", "", ctx, trace);
+		assert.equal(await statusEventually(trace, "budget-routing/hetzner", "hetzner out of budget"), "hetzner out of budget");
+	} finally {
+		restore();
+	}
+});
+
+test("before_agent_start renews a figure that was never fetched, and leaves a fresh one alone", async () => {
+	let calls = 0;
+	const { pi, ctx, trace, envName, restore } = await loadHetzner({ projectToken: null, onFetch: () => calls++ });
+	try {
+		// session_start's refresh runs off the handler; let it see the unset variable first.
+		await new Promise((r) => setTimeout(r, 50));
+		process.env[envName] = HZ_PROJECT_TOKEN;
+		await pi.handlers.get("before_agent_start")?.[0]({ systemPromptOptions: {} }, ctx);
+		assert.equal(calls, 2);
+		assert.equal(trace.statuses.get("budget-routing/hetzner"), "hetzner 10%");
+		await pi.handlers.get("before_agent_start")?.[0]({ systemPromptOptions: {} }, ctx);
+		assert.equal(calls, 2);
+	} finally {
+		restore();
+	}
+});
+
+// projectToken is the config-value form of the credential source, resolved at fetch time like a
+// models.json apiKey: a template interpolates the environment, a command runs through the shell.
+test("a projectToken value resolves at fetch time, as a template and as a command", async () => {
+	process.env.BUDGET_HZ_TEST_TOKEN = HZ_PROJECT_TOKEN;
+	const template = await loadHetzner({ hetznerBlock: { refreshMinutes: 15, projectToken: "$BUDGET_HZ_TEST_TOKEN" } });
+	try {
+		assert.equal(await statusEventually(template.trace, "budget-routing/hetzner", "hetzner 10%"), "hetzner 10%");
+	} finally {
+		template.restore();
+	}
+	const command = await loadHetzner({ hetznerBlock: { refreshMinutes: 15, projectToken: "!printf %s $BUDGET_HZ_TEST_TOKEN" } });
+	try {
+		assert.equal(await statusEventually(command.trace, "budget-routing/hetzner", "hetzner 10%"), "hetzner 10%");
+	} finally {
+		delete process.env.BUDGET_HZ_TEST_TOKEN;
+		command.restore();
+	}
+});
+
+test("an explicit projectToken that yields nothing is cap unknown, never fail-open", async () => {
+	const unset = await loadHetzner({ hetznerBlock: { refreshMinutes: 15, projectToken: "$BUDGET_HZ_UNSET_XYZ" } });
+	try {
+		assert.equal(await statusEventually(unset.trace, "budget-routing/hetzner", "hetzner ? cap unknown"), "hetzner ? cap unknown");
+		assert.match(await runBudget(unset.pi, "", unset.trace), /BUDGET_HZ_UNSET_XYZ in the hetzner projectToken is not set/);
+	} finally {
+		unset.restore();
+	}
+	const failing = await loadHetzner({ hetznerBlock: { refreshMinutes: 15, projectToken: "!false" } });
+	try {
+		assert.equal(await statusEventually(failing.trace, "budget-routing/hetzner", "hetzner ? cap unknown"), "hetzner ? cap unknown");
+		assert.match(await runBudget(failing.pi, "", failing.trace), /projectToken command failed \(exit 1\)/);
+	} finally {
+		failing.restore();
 	}
 });

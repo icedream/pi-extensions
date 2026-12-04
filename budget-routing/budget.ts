@@ -44,6 +44,23 @@ export interface BalanceConfig {
 	refreshMinutes: number;
 }
 
+export interface HetznerConfig {
+	/** Minimum minutes between token fetches. */
+	refreshMinutes: number;
+	/**
+	 * Name of the environment variable holding a Hetzner Cloud project API token (read access). An
+	 * unset default variable means this machine never configured the token, and the meter fails open.
+	 */
+	projectTokenEnv: string;
+	/**
+	 * The project API token as a config value, in the same syntax models.json documents for apiKey:
+	 * `!command` runs through the shell and uses stdout, `$VAR` and `${VAR}` interpolate the
+	 * environment, `$$` and `$!` escape literals. An explicit source that yields nothing is an
+	 * unreadable figure, never a silent fail-open. Alternative to `projectTokenEnv`, not both.
+	 */
+	projectToken?: string;
+}
+
 export const USAGE_SOURCES = ["gcp-quota"] as const;
 export type UsageSource = (typeof USAGE_SOURCES)[number];
 
@@ -84,6 +101,13 @@ export interface ProviderBudget {
 	 * `seat` is only honoured for Copilot: a provider renamed locally gets no figure.
 	 */
 	balance?: BalanceConfig;
+	/**
+	 * Reads the month-to-date usage and monthly cap of the Hetzner Inference Token that Pi's key belongs
+	 * to, through the Cloud API. Opt-in: nothing is fetched without the block.
+	 */
+	hetzner?: HetznerConfig;
+	/** USD per EUR, the one conversion rate for a provider billed in EUR. Prices and live figures both use it. */
+	usdPerEur?: number;
 	/** A request counter instead of a money figure, for a provider with no readable bill. */
 	usage?: UsageConfig;
 }
@@ -114,6 +138,7 @@ export const DEFAULT_THRESHOLDS: Thresholds = { nudge: 0.7, warn: 0.8, prepare: 
 
 export const DEFAULT_SEAT: SeatConfig = { refreshMinutes: 15, credential: "auto" };
 export const DEFAULT_BALANCE: BalanceConfig = { refreshMinutes: 15 };
+export const DEFAULT_HETZNER: HetznerConfig = { refreshMinutes: 15, projectTokenEnv: "HCLOUD_TOKEN" };
 
 export const DEFAULT_ADVISORY: AdvisoryConfig = { models: [], maxModels: 8 };
 
@@ -190,6 +215,23 @@ function parseBalance(raw: unknown, name: string): BalanceConfig | undefined {
 	return { refreshMinutes };
 }
 
+function parseHetznerConfig(raw: unknown, name: string): HetznerConfig | undefined {
+	if (raw === undefined) return undefined;
+	const h = raw as Record<string, unknown>;
+	if (typeof h !== "object" || h === null || Array.isArray(h)) throw new Error(`budget config: ${name} must be an object`);
+	const refreshMinutes = h.refreshMinutes === undefined ? DEFAULT_HETZNER.refreshMinutes : num(h.refreshMinutes, `${name}.refreshMinutes`);
+	if (refreshMinutes < 1) throw new Error(`budget config: ${name}.refreshMinutes must be >= 1`);
+	if (h.projectTokenEnv !== undefined && typeof h.projectTokenEnv !== "string") throw new Error(`budget config: ${name}.projectTokenEnv must be a variable name`);
+	if (h.projectToken !== undefined && (typeof h.projectToken !== "string" || h.projectToken === "")) throw new Error(`budget config: ${name}.projectToken must be a non-empty config value`);
+	if (h.projectToken !== undefined && h.projectTokenEnv !== undefined) throw new Error(`budget config: ${name}.projectToken and ${name}.projectTokenEnv are alternatives, not both`);
+	// An empty name means the default one, the same as leaving it out.
+	return {
+		refreshMinutes,
+		projectTokenEnv: (h.projectTokenEnv as string | undefined) || DEFAULT_HETZNER.projectTokenEnv,
+		...(h.projectToken === undefined ? {} : { projectToken: h.projectToken as string }),
+	};
+}
+
 function parseUsage(raw: unknown, name: string): UsageConfig | undefined {
 	if (raw === undefined) return undefined;
 	const u = raw as Record<string, unknown>;
@@ -228,6 +270,8 @@ function parseProvider(raw: unknown, shared: Thresholds): ProviderBudget {
 	const name = str(r.provider, "provider");
 	const monthlyCapUsd = optNum(r.monthlyCapUsd, `${name}.monthlyCapUsd`);
 	if (monthlyCapUsd !== undefined && monthlyCapUsd <= 0) throw new Error(`budget config: ${name}.monthlyCapUsd must be positive`);
+	const usdPerEur = optNum(r.usdPerEur, `${name}.usdPerEur`);
+	if (usdPerEur !== undefined && usdPerEur <= 0) throw new Error(`budget config: ${name}.usdPerEur must be positive`);
 	const billing = r.billing === undefined ? undefined : oneOf<Billing>(r.billing, ["credits", "metered", "free"] as const, `${name}.billing`, "metered");
 	return {
 		provider: name,
@@ -238,6 +282,8 @@ function parseProvider(raw: unknown, shared: Thresholds): ProviderBudget {
 		observed: parseObserved(r.observed, `${name}.observed`),
 		seat: parseSeat(r.seat, `${name}.seat`),
 		balance: parseBalance(r.balance, `${name}.balance`),
+		hetzner: parseHetznerConfig(r.hetzner, `${name}.hetzner`),
+		...(usdPerEur === undefined ? {} : { usdPerEur }),
 		usage: parseUsage(r.usage, `${name}.usage`),
 	};
 }
@@ -459,6 +505,83 @@ export function parseBalanceFigure(raw: unknown): BalanceFigure {
 	};
 }
 
+/** Hetzner's inference keys start with this; the Cloud API lists their first characters as `key_prefix`. */
+const HETZNER_KEY_START = "hit_";
+const HETZNER_MIN_PREFIX = 4;
+
+/** One page of `GET /v1/inference_tokens`: the raw token objects and the next page number, if any. */
+export function parseHetznerPage(raw: unknown): { tokens: unknown[]; nextPage?: number } {
+	if (typeof raw !== "object" || raw === null) throw new Error("hetzner payload must be a JSON object");
+	const r = raw as Record<string, unknown>;
+	if (!Array.isArray(r.inference_tokens)) throw new Error("hetzner payload has no inference_tokens list");
+	const meta = r.meta as { pagination?: { next_page?: unknown } } | undefined;
+	const next = meta?.pagination?.next_page;
+	return { tokens: r.inference_tokens, ...(typeof next === "number" && Number.isInteger(next) && next > 0 ? { nextPage: next } : {}) };
+}
+
+/** An inference token as the Cloud API reports it. Amounts are net (excl. VAT), the way the Console shows them. */
+export interface HetznerToken {
+	name: string;
+	/** Month-to-date consumption, in `currency`. */
+	usageNet: number;
+	/**
+	 * Billing currency as the payload reports it. The live endpoint reports none at all; the entry's
+	 * `usdPerEur` is then what declares the account bills in EUR.
+	 */
+	currency: string | undefined;
+	/** The monthly cap, in `currency`. Absent when the token has none. */
+	capNet?: number;
+}
+
+/** Hetzner sends money as decimal strings. A number is accepted too; anything else is an error, never a guess. */
+function parseDecimal(v: unknown, name: string): number {
+	if (typeof v === "number" && Number.isFinite(v)) return v;
+	if (typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim())) return Number(v.trim());
+	throw new Error(`hetzner payload: ${name} is not a decimal amount`);
+}
+
+/**
+ * Picks the token the inference key belongs to and reads it. The match is on `key_prefix` alone, and
+ * only prefixes of at least four characters count, so an empty or short prefix cannot match everything.
+ * Messages never carry the key or the prefix. `source` only names the configured credential source the
+ * user can fix, such as an environment variable name or "the projectToken command".
+ */
+export function pickHetznerToken(tokens: readonly unknown[], inferenceKey: string, source: string): HetznerToken {
+	if (!inferenceKey.startsWith(HETZNER_KEY_START)) {
+		throw new Error(`the key Pi holds for this provider is not a Hetzner inference key (expected ${HETZNER_KEY_START}...), so its token cannot be found`);
+	}
+	const hits = tokens.filter((t) => {
+		const prefix = (t as { key_prefix?: unknown } | null)?.key_prefix;
+		return typeof prefix === "string" && prefix.length >= HETZNER_MIN_PREFIX && inferenceKey.startsWith(prefix);
+	});
+	if (hits.length === 0) throw new Error(`no inference token in that project matches Pi's key: ${source} is from a different project than the inference key`);
+	if (hits.length > 1) throw new Error(`${hits.length} inference tokens in that project match Pi's key, so the figure is ambiguous`);
+
+	const t = hits[0] as Record<string, unknown>;
+	const usage = t.usage as Record<string, unknown> | null | undefined;
+	if (typeof usage !== "object" || usage === null) throw new Error("hetzner payload: the matching token has no usage");
+	// The live endpoint reports no currency at all. Where one is present it must match the cap's.
+	const currency = typeof usage.currency === "string" && usage.currency !== "" ? usage.currency : undefined;
+	// cost_cap is a decimal string, or null and absent for a token without one. A zero cap stays zero.
+	const rawCap = t.cost_cap;
+	let capNet: number | undefined;
+	if (rawCap !== undefined && rawCap !== null) {
+		if (typeof rawCap === "object") {
+			const cap = rawCap as Record<string, unknown>;
+			if (currency !== undefined && cap.currency !== undefined && cap.currency !== currency) throw new Error("hetzner payload: cost_cap and usage are in different currencies");
+			capNet = parseDecimal(cap.net, "cost_cap.net");
+		} else {
+			capNet = parseDecimal(rawCap, "cost_cap");
+		}
+	}
+	return {
+		name: typeof t.name === "string" ? t.name : "",
+		usageNet: parseDecimal(usage.net, "usage.net"),
+		currency,
+		...(capNet === undefined ? {} : { capNet }),
+	};
+}
+
 /** A counter read from the provider's own meter, in the provider's own unit rather than dollars. */
 export interface UsageCounter {
 	requests: number;
@@ -507,7 +630,7 @@ export function parseQuotaUsage(raw: unknown, opts: { quotaMetric: string; perio
 }
 
 /**
- * A usage figure fetched from the provider itself. The Copilot seat and the Opper wallet both
+ * A usage figure fetched from the provider itself. The Copilot seat, the Opper wallet and the Hetzner token all
  * normalize into this, so the meter, the cap and the validity rule live in one place.
  */
 export interface LiveFigure {
@@ -532,7 +655,7 @@ export interface LiveFigure {
 	caps: boolean;
 	blocked?: boolean;
 	blockReason?: string;
-	label: "seat" | "balance";
+	label: "seat" | "balance" | "hetzner";
 	/** One line for the refresh command, worded by whoever fetched the figure. */
 	detail: string;
 }
@@ -578,6 +701,38 @@ export function balanceLiveFigure(f: BalanceFigure, refreshMinutes: number, asOf
 		...(f.blockReason === undefined ? {} : { blockReason: f.blockReason }),
 		label: "balance",
 		detail: `${usd(f.spendUsd)} spent this period, ${usd(f.balanceUsd)} left in the account`,
+	};
+}
+
+/**
+ * A Hetzner inference token as a live figure. The token's own `cost_cap` is a ceiling the provider
+ * enforces, so it goes in `limitUsd`. There is no balance, no allowance and no snapshot time: the
+ * figure is stamped with the fetch time. The payload may report no currency; a set `usdPerEur` then
+ * declares the account bills in EUR, and without either the figure is refused rather than guessed.
+ */
+export function hetznerLiveFigure(t: HetznerToken, opts: { usdPerEur?: number; reset: ResetZone; refreshMinutes: number; now?: Date }): LiveFigure {
+	const now = opts.now ?? new Date();
+	const currency = t.currency ?? (opts.usdPerEur !== undefined ? "EUR" : undefined);
+	let rate: number;
+	if (currency === "USD") rate = 1;
+	else if (currency === "EUR") {
+		if (opts.usdPerEur === undefined) throw new Error("hetzner usage is in EUR: set usdPerEur on this provider entry");
+		rate = opts.usdPerEur;
+	} else if (currency === undefined) throw new Error("hetzner payload reports no currency: set usdPerEur on this provider entry to declare the account bills in EUR");
+	else throw new Error(`hetzner usage is in ${currency}: only EUR and USD are converted`);
+	const spendUsd = t.usageNet * rate;
+	const limitUsd = t.capNet === undefined ? undefined : t.capNet * rate;
+	const cap = t.capNet === undefined ? "no cap" : `cap ${t.capNet.toFixed(2)} ${currency}`;
+	return {
+		spendUsd,
+		...(limitUsd === undefined ? {} : { limitUsd }),
+		asOfMs: now.getTime(),
+		validFromMs: monthStartMs(now, opts.reset),
+		validUntilMs: monthEndMs(now, opts.reset),
+		staleAfterMs: opts.refreshMinutes * 4 * 60_000,
+		caps: true,
+		label: "hetzner",
+		detail: `${t.name || "inference token"}: ${t.usageNet.toFixed(2)} ${currency} used this month (net), ${cap}`,
 	};
 }
 
@@ -898,6 +1053,8 @@ export interface ProviderStatus {
 	observationIgnored: boolean;
 	/** Money left in a prepaid account, from the provider's own figure. */
 	balanceUsd?: number;
+	/** Which kind of fetched figure backs this status, for the figure column. */
+	figureKind?: LiveFigure["label"];
 	/** A figure was fetched for this provider but is too old or outside its period to use. */
 	figureStale?: boolean;
 	/** The spend lives on the provider's account and its figure is unusable, so the cap state is unknown. */
@@ -914,7 +1071,7 @@ export interface ProviderStatus {
  * figure measures those, so a missing one is not a small error but a missing quantity.
  */
 export function billsExternally(pb: ProviderBudget): boolean {
-	return pb.provider === "github-copilot" || pb.balance !== undefined;
+	return pb.provider === "github-copilot" || pb.balance !== undefined || pb.hetzner !== undefined;
 }
 
 /** Billing shape for a provider: the config wins, otherwise a Copilot seat is credits and a zero-priced model is free. */
@@ -961,7 +1118,7 @@ export function providerStatus(
 		source: m.source,
 		observationIgnored: m.observationIgnored,
 		...(live?.balanceUsd === undefined ? {} : { balanceUsd: live.balanceUsd }),
-		...(live === undefined ? {} : { figureStale: !figureUsable(live, now) }),
+		...(live === undefined ? {} : { figureStale: !figureUsable(live, now), figureKind: live.label }),
 		...(m.capUnknown === true ? { capUnknown: true } : {}),
 		...(liveError === undefined ? {} : { liveError }),
 		...(usage === undefined ? {} : { usage }),
@@ -1385,7 +1542,7 @@ function headroomLabel(s: ProviderStatus | undefined): string {
 
 /** Where the spent figure came from, with the kind of figure named when there is a fetched one. */
 function figureLabel(s: ProviderStatus): string {
-	if (s.source === "live") return s.balanceUsd === undefined ? "live (seat)" : "live (balance)";
+	if (s.source === "live") return `live (${s.figureKind ?? (s.balanceUsd === undefined ? "seat" : "balance")})`;
 	if (s.capUnknown) return s.liveError === undefined ? `${s.source} (figure unreadable)` : `${s.source} (figure unreadable: ${s.liveError})`;
 	if (s.figureStale) return `${s.source} (figure stale)`;
 	return s.source;

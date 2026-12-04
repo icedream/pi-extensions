@@ -43,6 +43,13 @@
       "balance": { "refreshMinutes": 15 }
     },
     {
+      "provider": "hetzner",
+      "reset": "utc",
+      "billing": "metered",
+      "usdPerEur": 1.0827,
+      "hetzner": { "refreshMinutes": 15, "projectTokenEnv": "HCLOUD_TOKEN" }
+    },
+    {
       "provider": "google",
       "reset": "utc",
       "usage": { "source": "gcp-quota", "projectEnv": "BUDGET_GOOGLE_PROJECT", "refreshMinutes": 15 }

@@ -18,6 +18,10 @@ import {
 	DEFAULT_THRESHOLDS,
 	effectiveCapUsd,
 	figureUsable,
+	billsExternally,
+	hetznerLiveFigure,
+	parseHetznerPage,
+	pickHetznerToken,
 	formatCost,
 	localConfigPath,
 	loadConfig,
@@ -228,7 +232,7 @@ const REGISTRY = [
 	{ provider: COPILOT, id: "claude-sonnet-5.5" },
 	{ provider: "freellmapi", id: "auto" },
 	{ provider: "freellmapi", id: "openai/gpt-oss-120b:free" },
-	{ provider: "hetzner", id: "Qwen3.8-27B" },
+	{ provider: "hetzner", id: "Aleph-Alpha/Kolibri-1" },
 	{ provider: "kubeai", id: "claude-sonnet-5.5" },
 	{ provider: "icedream-homepc/strata", id: "qwen3.8-flash-next-iq3_s" },
 ];
@@ -351,13 +355,13 @@ test("applyDivert does not touch launches aimed at another provider", () => {
 	assert.deepEqual(applyDivert(researcher, opts), { rewritten: 0, rejected: [], passed: ["researcher"] });
 	assert.equal(researcher.model, "freellmapi/auto");
 
-	const advisor = { agent: "advisor", model: "hetzner/Qwen3.8-27B:xhigh", task: "critique" };
+	const advisor = { agent: "advisor", model: "hetzner/Aleph-Alpha/Kolibri-1:xhigh", task: "critique" };
 	assert.deepEqual(applyDivert(advisor, opts), { rewritten: 0, rejected: [], passed: ["advisor"] });
 
 	// A local-eligible agent that already names another provider keeps that model.
-	const scout = { agent: "scout", model: "hetzner/Qwen3.8-27B", task: "look" };
+	const scout = { agent: "scout", model: "hetzner/Aleph-Alpha/Kolibri-1", task: "look" };
 	assert.deepEqual(applyDivert(scout, opts), { rewritten: 0, rejected: [], passed: ["scout"] });
-	assert.equal(scout.model, "hetzner/Qwen3.8-27B");
+	assert.equal(scout.model, "hetzner/Aleph-Alpha/Kolibri-1");
 
 	// Mixed batch: only the copilot launch is a candidate.
 	const batch = {
@@ -416,9 +420,11 @@ test("providerForModelRef resolves full ids, bare ids, and thinking suffixes", (
 	assert.equal(providerForModelRef("freellmapi/auto", REGISTRY), "freellmapi");
 	// Provider names may contain slashes: the full id, not the first slash, decides.
 	assert.equal(providerForModelRef(LOCAL_REF, REGISTRY), "icedream-homepc/strata");
-	assert.equal(providerForModelRef("hetzner/Qwen3.8-27B:xhigh", REGISTRY), "hetzner");
+	assert.equal(providerForModelRef("hetzner/Aleph-Alpha/Kolibri-1:xhigh", REGISTRY), "hetzner");
 	assert.equal(providerForModelRef("openai/gpt-oss-120b:free", REGISTRY), "freellmapi");
-	assert.equal(providerForModelRef("Qwen3.8-27B", REGISTRY), "hetzner");
+	assert.equal(providerForModelRef("Aleph-Alpha/Kolibri-1", REGISTRY), "hetzner");
+	// A bare id without a slash resolves too.
+	assert.equal(providerForModelRef("auto", REGISTRY), "freellmapi");
 	assert.equal(providerForModelRef("claude-sonnet-5.5", REGISTRY), undefined); // ambiguous
 	assert.equal(providerForModelRef("nope/nope", REGISTRY), undefined);
 	assert.equal(providerForModelRef("", REGISTRY), undefined);
@@ -1343,4 +1349,209 @@ test("requestedProviders names what a launch spends, inherited launches included
 	assert.deepEqual(requestedProviders({ tasks: [{ agent: "a", model: "github-copilot/claude-sonnet-5.5" }, { agent: "b" }] }, REGISTRY, COPILOT), [COPILOT, COPILOT]);
 	// An unresolvable reference is not attributed to anyone rather than guessed at.
 	assert.deepEqual(requestedProviders({ agent: "a", model: "nope/nope" }, REGISTRY, COPILOT), []);
+});
+
+// Hetzner inference token figure. The payload shape is the verified live one (2026-12-04): money is
+// a decimal string, `usage` carries `net` and `gross` and no currency, `cost_cap` is a decimal string
+// or null.
+const HZ_KEY = "hit_0123456789abcdef0123456789abcdef";
+const hzToken = (over: Record<string, unknown> = {}) => ({
+	id: 7,
+	name: "pi-main",
+	key_prefix: "hit_0123",
+	usage: { net: "12.34", gross: "14.69" },
+	cost_cap: "100.00",
+	...over,
+});
+const { provider: _p, monthlyCapUsd: _m, ...hzBase } = validRaw;
+const hzProviderRaw = { provider: "hetzner", billing: "metered", reset: "utc", usdPerEur: 1.0827, hetzner: { refreshMinutes: 15, projectTokenEnv: "HCLOUD_TOKEN" } };
+const hzRaw = { ...hzBase, providers: [hzProviderRaw] };
+
+test("parseConfig reads the hetzner block, defaults it, and keeps it opt-in", () => {
+	const withBlock = parseConfig(hzRaw).providers[0];
+	assert.deepEqual(withBlock.hetzner, { refreshMinutes: 15, projectTokenEnv: "HCLOUD_TOKEN" });
+	assert.equal(withBlock.usdPerEur, 1.0827);
+	const bare = parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: {} }] }).providers[0];
+	assert.deepEqual(bare.hetzner, { refreshMinutes: 15, projectTokenEnv: "HCLOUD_TOKEN" });
+	assert.equal(parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: { projectTokenEnv: "" } }] }).providers[0].hetzner?.projectTokenEnv, "HCLOUD_TOKEN");
+	assert.equal(parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: { projectTokenEnv: "MY_HZ" } }] }).providers[0].hetzner?.projectTokenEnv, "MY_HZ");
+	assert.equal(parseConfig({ ...hzBase, providers: [{ provider: "hetzner" }] }).providers[0].hetzner, undefined);
+	assert.throws(() => parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: { refreshMinutes: 0 } }] }), /hetzner.refreshMinutes must be >= 1/);
+	assert.throws(() => parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: "tok_literal" }] }), /hetzner must be an object/);
+	assert.throws(() => parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: { projectTokenEnv: 5 } }] }), /projectTokenEnv must be a variable name/);
+	assert.throws(() => parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: { projectToken: 5 } }] }), /projectToken must be a non-empty config value/);
+	assert.throws(() => parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: { projectToken: "" } }] }), /projectToken must be a non-empty config value/);
+	assert.throws(() => parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: { projectToken: "!echo x", projectTokenEnv: "X" } }] }), /alternatives, not both/);
+	const withToken = parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: { projectToken: "!echo x" } }] }).providers[0];
+	assert.deepEqual(withToken.hetzner, { refreshMinutes: 15, projectTokenEnv: "HCLOUD_TOKEN", projectToken: "!echo x" });
+	assert.throws(() => parseConfig({ ...hzBase, providers: [{ provider: "hetzner", hetzner: { projectToken: "!echo x", projectTokenEnv: "" } }] }), /alternatives, not both/);
+	assert.throws(() => parseConfig({ ...hzBase, providers: [{ provider: "hetzner", usdPerEur: 0 }] }), /usdPerEur must be positive/);
+});
+
+test("a machine-local hetzner block replaces the shared one whole", () => {
+	const merged = mergeConfigRaw(hzRaw, { providers: [{ provider: "hetzner", hetzner: { projectTokenEnv: "OTHER" } }] });
+	const entry = (merged.providers as Array<Record<string, unknown>>)[0];
+	assert.deepEqual(entry.hetzner, { projectTokenEnv: "OTHER" });
+	assert.equal(entry.usdPerEur, 1.0827, "keys the local entry does not name stay");
+	assert.equal(parseConfig(merged).providers[0].hetzner?.refreshMinutes, 15);
+});
+
+test("parseHetznerPage returns the tokens and the next page number", () => {
+	assert.deepEqual(parseHetznerPage({ inference_tokens: [hzToken()], meta: { pagination: { page: 1, next_page: 2 } } }), { tokens: [hzToken()], nextPage: 2 });
+	assert.deepEqual(parseHetznerPage({ inference_tokens: [], meta: { pagination: { page: 2, next_page: null } } }), { tokens: [] });
+	assert.deepEqual(parseHetznerPage({ inference_tokens: [] }), { tokens: [] });
+	assert.throws(() => parseHetznerPage({ tokens: [] }), /no inference_tokens list/);
+	assert.throws(() => parseHetznerPage(null), /JSON object/);
+});
+
+test("pickHetznerToken matches on the key prefix and reads decimal strings", () => {
+	const t = pickHetznerToken([hzToken({ key_prefix: "hit_ffff", name: "other" }), hzToken()], HZ_KEY, "HCLOUD_TOKEN");
+	assert.deepEqual(t, { name: "pi-main", usageNet: 12.34, currency: undefined, capNet: 100 });
+	// A decimal string with many digits parses as a string, not through a number-only check.
+	assert.equal(pickHetznerToken([hzToken({ cost_cap: "0.0001", usage: { net: "0.10", currency: "EUR" } })], HZ_KEY, "X").capNet, 0.0001);
+	assert.equal(pickHetznerToken([hzToken({ usage: { net: 3.5, currency: "EUR" } })], HZ_KEY, "X").usageNet, 3.5);
+	assert.throws(() => pickHetznerToken([hzToken({ usage: { net: "twelve", currency: "EUR" } })], HZ_KEY, "X"), /usage.net is not a decimal amount/);
+	// No currency in the payload is not an error here; the figure builder resolves it from usdPerEur.
+	assert.equal(pickHetznerToken([hzToken({ usage: { net: "1.0" } })], HZ_KEY, "X").currency, undefined);
+	assert.throws(() => pickHetznerToken([hzToken({ usage: null })], HZ_KEY, "X"), /no usage/);
+});
+
+test("pickHetznerToken reads a missing, null, zero and object cost_cap apart", () => {
+	const cap = (over: Record<string, unknown>) => pickHetznerToken([hzToken(over)], HZ_KEY, "X").capNet;
+	assert.equal(cap({ cost_cap: null }), undefined);
+	assert.equal(cap({ cost_cap: undefined }), undefined);
+	// Zero is a cap of zero, not "no cap".
+	assert.equal(cap({ cost_cap: "0" }), 0);
+	assert.equal(cap({ cost_cap: "0.00" }), 0);
+	assert.equal(cap({ cost_cap: "250.50" }), 250.5);
+	// A cap currency is only compared where the payload reports one at all.
+	assert.equal(cap({ cost_cap: { net: "75.00", currency: "EUR" } }), 75);
+	assert.throws(() => cap({ usage: { net: "12.34", currency: "EUR" }, cost_cap: { net: "75.00", currency: "USD" } }), /different currencies/);
+	assert.throws(() => cap({ cost_cap: "a lot" }), /cost_cap is not a decimal amount/);
+});
+
+test("pickHetznerToken guards the key and the prefix, and never prints either", () => {
+	// Not a Hetzner key at all.
+	assert.throws(() => pickHetznerToken([hzToken()], "sk-live-0123456789", "HCLOUD_TOKEN"), /not a Hetzner inference key/);
+	// Empty and short prefixes cannot match everything.
+	assert.throws(() => pickHetznerToken([hzToken({ key_prefix: "" })], HZ_KEY, "HCLOUD_TOKEN"), /different project/);
+	assert.throws(() => pickHetznerToken([hzToken({ key_prefix: "hit" })], HZ_KEY, "HCLOUD_TOKEN"), /different project/);
+	assert.throws(() => pickHetznerToken([hzToken({ key_prefix: null }), hzToken({ key_prefix: 5 })], HZ_KEY, "HCLOUD_TOKEN"), /different project/);
+	// Zero tokens and no match are the same permanent error, with the fixable variable named.
+	assert.throws(() => pickHetznerToken([], HZ_KEY, "HCLOUD_TOKEN"), /HCLOUD_TOKEN is from a different project than the inference key/);
+	assert.throws(() => pickHetznerToken([hzToken({ key_prefix: "hit_aaaa" })], HZ_KEY, "HCLOUD_TOKEN"), /different project/);
+	// Several matches are ambiguous.
+	assert.throws(() => pickHetznerToken([hzToken(), hzToken({ id: 8, key_prefix: "hit_01234" })], HZ_KEY, "HCLOUD_TOKEN"), /2 inference tokens .* match Pi's key, so the figure is ambiguous/);
+	for (const [tokens, key] of [
+		[[], HZ_KEY],
+		[[hzToken(), hzToken({ id: 8 })], HZ_KEY],
+		[[hzToken()], "sk-live-0123456789"],
+	] as const) {
+		try {
+			pickHetznerToken(tokens, key, "HCLOUD_TOKEN");
+			assert.fail("expected an error");
+		} catch (err) {
+			const msg = (err as Error).message;
+			assert.ok(!msg.includes(key) && !msg.includes("hit_0123") && !msg.includes("0123456789"), msg);
+		}
+	}
+});
+
+test("hetznerLiveFigure converts EUR with usdPerEur, keeps USD, and refuses other currencies", () => {
+	const now = new Date("2026-12-10T08:30:00Z");
+	const base = { reset: "utc" as const, refreshMinutes: 15, now };
+	const f = hetznerLiveFigure({ name: "pi-main", usageNet: 12.34, currency: "EUR", capNet: 100 }, { ...base, usdPerEur: 1.0827 });
+	assert.ok(Math.abs(f.spendUsd - 12.34 * 1.0827) < 1e-9);
+	assert.ok(Math.abs((f.limitUsd ?? 0) - 108.27) < 1e-9);
+	// The ceiling the provider enforces goes in limitUsd; no wallet or allowance slot is set.
+	assert.equal(f.hardCapUsd, undefined);
+	assert.equal(f.balanceUsd, undefined);
+	assert.equal(f.caps, true);
+	assert.equal(f.label, "hetzner");
+	assert.equal(f.asOfMs, now.getTime());
+	assert.match(f.detail, /pi-main: 12.34 EUR used this month \(net\), cap 100.00 EUR/);
+
+	const usdFigure = hetznerLiveFigure({ name: "t", usageNet: 2, currency: "USD", capNet: 10 }, base);
+	assert.equal(usdFigure.spendUsd, 2);
+	assert.equal(usdFigure.limitUsd, 10);
+	assert.equal("limitUsd" in hetznerLiveFigure({ name: "t", usageNet: 2, currency: "USD" }, base), false);
+
+	assert.throws(() => hetznerLiveFigure({ name: "t", usageNet: 1, currency: "EUR" }, base), /set usdPerEur/);
+	assert.throws(() => hetznerLiveFigure({ name: "t", usageNet: 1, currency: "CHF" }, { ...base, usdPerEur: 1.08 }), /only EUR and USD are converted/);
+	// No currency in the payload: usdPerEur declares EUR, and without it there is no guess.
+	const noCurrency = hetznerLiveFigure({ name: "t", usageNet: 2, currency: undefined, capNet: 10 }, { ...base, usdPerEur: 1.0827 });
+	assert.ok(Math.abs(noCurrency.spendUsd - 2 * 1.0827) < 1e-9);
+	assert.match(noCurrency.detail, /2\.00 EUR used this month \(net\), cap 10\.00 EUR/);
+	assert.throws(() => hetznerLiveFigure({ name: "t", usageNet: 1, currency: undefined }, base), /payload reports no currency/);
+});
+
+test("hetznerLiveFigure maps the month around the fetch time in the entry's reset zone", () => {
+	const opts = { usdPerEur: 1, refreshMinutes: 15 };
+	// 23:30 UTC on the last day: local time may already be the next month, utc is not.
+	const now = new Date("2026-12-31T23:30:00Z");
+	const utc = hetznerLiveFigure({ name: "t", usageNet: 1, currency: "EUR" }, { ...opts, reset: "utc", now });
+	assert.equal(new Date(utc.validFromMs).toISOString(), "2026-12-01T00:00:00.000Z");
+	assert.equal(new Date(utc.validUntilMs).toISOString(), "2027-01-01T00:00:00.000Z");
+	assert.equal(utc.staleAfterMs, 60 * 60_000);
+	assert.equal(figureUsable(utc, new Date("2026-12-31T23:40:00Z")), true);
+	// The rollover window: past validUntilMs the figure stops counting before the next fetch.
+	assert.equal(figureUsable(utc, new Date("2027-01-01T00:01:00Z")), false);
+	// And an old figure inside the month ages out after 4 x refreshMinutes.
+	assert.equal(figureUsable(utc, new Date("2026-12-31T23:59:00Z")), true);
+	const early = hetznerLiveFigure({ name: "t", usageNet: 1, currency: "EUR" }, { ...opts, reset: "utc", now: new Date("2026-12-10T08:00:00Z") });
+	assert.equal(figureUsable(early, new Date("2026-12-10T09:01:00Z")), false);
+});
+
+test("a hetzner figure sets the cap, reads as live (hetzner), and has no balance wording", () => {
+	const pb = parseConfig(hzRaw).providers[0];
+	const live = hetznerLiveFigure({ name: "pi-main", usageNet: 10, currency: "EUR", capNet: 100 }, { usdPerEur: 1.0827, reset: "utc", refreshMinutes: 15 });
+	const s = providerStatus(pb, { spend: live.spendUsd, source: "live", observationIgnored: false }, "metered", undefined, new Date(), live);
+	assert.equal(s.figureKind, "hetzner");
+	assert.ok(Math.abs((s.capUsd ?? 0) - 108.27) < 1e-9);
+	assert.equal(s.pct, 10);
+	assert.equal(s.balanceUsd, undefined);
+	// No `~`: this is the provider's own number.
+	assert.deepEqual(statusLabel(s), { text: "hetzner 10%", color: "dim" });
+	const table = costTable([s], []);
+	assert.match(table, /live \(hetzner\)/);
+	assert.doesNotMatch(table, /left in|balance/);
+	assert.match(table, /90% left/);
+	const meter = providerStatus({ ...pb, monthlyCapUsd: 50 }, { spend: 5, source: "meter", observationIgnored: false }, "metered");
+	assert.match(statusLabel(meter).text, /^hetzner ~/);
+
+	// A cap of zero is a drained cap, not an absent one.
+	const zero = hetznerLiveFigure({ name: "t", usageNet: 0, currency: "EUR", capNet: 0 }, { usdPerEur: 1.0827, reset: "utc", refreshMinutes: 15 });
+	const z = providerStatus(pb, { spend: 0, source: "live", observationIgnored: false }, "metered", undefined, new Date(), zero);
+	assert.equal(z.capUsd, 0);
+	assert.equal(z.tier, "divert");
+	// No cap on the token and none configured: tracked, never tiered.
+	const open = hetznerLiveFigure({ name: "t", usageNet: 4, currency: "EUR" }, { usdPerEur: 1.0827, reset: "utc", refreshMinutes: 15 });
+	const o = providerStatus(pb, { spend: open.spendUsd, source: "live", observationIgnored: false }, "metered", undefined, new Date(), open);
+	assert.equal(o.capUsd, undefined);
+	assert.equal(o.tier, "ok");
+	assert.equal(statusLabel(o).text, "hetzner $4.33");
+});
+
+test("a hetzner entry with the block bills externally, so an unreadable figure is cap unknown", async () => {
+	const withBlock = parseConfig(hzRaw).providers[0];
+	const without = parseConfig({ ...hzBase, providers: [{ provider: "hetzner" }] }).providers[0];
+	assert.equal(billsExternally(withBlock), true);
+	assert.equal(billsExternally(without), false);
+
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "budget-hz-"));
+	const cfg = parseConfig({ ...hzBase, providers: [hzProviderRaw, { provider: "mistral" }] });
+	const m = await monthSpendAll(cfg, dir, new Date(), new Map(), new Set(["hetzner", "mistral"]));
+	assert.equal(m.get("hetzner")?.capUnknown, true);
+	// Only an entry that wanted the figure is unknowable.
+	assert.equal(m.get("mistral")?.capUnknown, undefined);
+	assert.equal((await monthSpendAll(cfg, dir, new Date(), new Map(), new Set())).get("hetzner")?.capUnknown, undefined);
+});
+
+test("billingFor stays metered for hetzner while the zero-priced embedding ids are registered", () => {
+	const priced = { provider: "hetzner", id: "z-ai/glm-5.3-flash", cost: { input: 0.108, output: 0.433, cacheRead: 0.027, cacheWrite: 0 } };
+	const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const models = [priced, { provider: "hetzner", id: "BAAI/bge-m3", cost: zero }, { provider: "hetzner", id: "baai/bge-m3", cost: zero }];
+	assert.equal(billingFor(parseConfig({ ...hzBase, providers: [{ provider: "hetzner" }] }).providers[0], models), "metered");
+	// The explicit entry keeps it metered even if every override fails to load.
+	assert.equal(billingFor(parseConfig(hzRaw).providers[0], models.map((m) => ({ ...m, cost: zero }))), "metered");
 });
