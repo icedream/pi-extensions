@@ -6,6 +6,7 @@
       "env": { "GOFLAGS": "" },
       "detect": ["go.mod"],
       "extensions": [".go"],
+      "roots": ["go.mod"],
       "symbolKindMap": {
         "function": "function",
         "method": "method",
@@ -24,6 +25,7 @@
       "args": ["--stdio"],
       "detect": ["Cargo.toml"],
       "extensions": [".rs"],
+      "roots": [],
       "symbolKindMap": {
         "function": "function",
         "method": "method",
@@ -42,6 +44,7 @@
       "args": ["--stdio"],
       "detect": ["pyproject.toml", "setup.py", "setup.cfg", "Pipfile"],
       "extensions": [".py", ".pyi"],
+      "roots": [],
       "symbolKindMap": {
         "function": "function",
         "method": "method",
@@ -58,6 +61,7 @@
       "args": [],
       "detect": ["compile_commands.json", "Makefile", "CMakeLists.txt"],
       "extensions": [".c", ".cpp", ".h", ".hpp", ".cc", ".cxx", ".hh", ".hxx", ".c++", ".hpp++", ".tcc"],
+      "roots": [],
       "symbolKindMap": {
         "function": "function",
         "method": "method",
@@ -75,6 +79,7 @@
       "args": ["--stdio"],
       "detect": ["package.json", "tsconfig.json"],
       "extensions": [".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts"],
+      "roots": [],
       "symbolKindMap": {
         "function": "function",
         "method": "method",
@@ -90,5 +95,14 @@
         "namespace": "namespace"
       }
     }
+  },
+  "limits": {
+    "requestTimeoutMs": 20000,
+    "initializeTimeoutMs": 20000,
+    "buildBudgetMs": 120000,
+    "enrichBudgetMs": 30000,
+    "maxFiles": 2000,
+    "maxEnrichSymbols": 25,
+    "maxConsecutiveTimeouts": 3
   }
 }

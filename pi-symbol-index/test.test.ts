@@ -1,19 +1,26 @@
-// Self-contained unit tests for pi-symbol-index extension.
+// Self-contained unit tests for pi-symbol-index.
 // Run from within `pi-symbol-index/` (where this test.test.ts sits)
-//   via: `pi -p "Run the tests in test.test.ts"`
+//   via: `npm test`
 //
-// Tests exercise buildIndex and readIndex against a temporary Go project
-// and a temporary TypeScript project.
+// Tests exercise the tool entry points, the build path and the LSP transport against temporary Go
+// and TypeScript projects, plus stub language servers that stall or exit.
 
-import extensionDefault, { buildIndex, readIndex, INDEX_DIR } from './index.ts';
-import { crc32, toBase36, symbolNameMatches, findIdentifierColumn, loadTypeScriptModule } from './index.ts';
+import extensionDefault, { buildIndex, readIndex, INDEX_DIR, crc32, toBase36, symbolNameMatches, findIdentifierColumn, loadTypeScriptModule } from './index.ts';
+import { ensureIndex } from './build.ts';
+import { detectProject } from './project.ts';
+import { AbortedError } from './lsp.ts';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+// A toolchain download in a test would hide the timing assertions behind network latency.
+process.env.GOTOOLCHAIN = 'local';
 
 const sha256 = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
 
@@ -29,7 +36,7 @@ async function setupGoProject(): Promise<void> {
   await fs.mkdir(TEST_ROOT, { recursive: true });
   await fs.writeFile(
     path.join(TEST_ROOT, 'go.mod'),
-    'module pi-index-test\ngo 1.23\n',
+    'module pi-index-test\n\ngo 1.21\n',
   );
   // pkg/math/math.go
   await fs.mkdir(path.join(TEST_ROOT, 'pkg', 'math'), { recursive: true });
@@ -62,9 +69,125 @@ async function setupTsProject(): Promise<string> {
   return tsRoot;
 }
 
+/** A throwaway project directory with a single Go file. */
+async function makeGoProject(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), `sym_test_${prefix}_`));
+  await fs.writeFile(path.join(dir, 'go.mod'), 'module stub-test\n\ngo 1.21\n');
+  await fs.writeFile(path.join(dir, 'main.go'), 'package main\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n');
+  return dir;
+}
+
+/**
+ * Writes a stub language server and an extension directory whose config points at it.
+ *
+ * Modes: `silent` never answers, `silent-after-init` answers initialize and then stalls,
+ * `die-init` exits before answering, `die-after-init` exits when the first documentSymbol arrives.
+ * The stub records its pid so a test can prove the extension killed it.
+ */
+async function makeStubServer(mode: string): Promise<{ extensionDir: string; pidFile: string }> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), `sym_test_stub_${mode}_`));
+  const pidFile = path.join(dir, 'stub.pid');
+  await fs.writeFile(path.join(dir, 'stub.mjs'), `import fs from "node:fs";
+const mode = process.argv[2];
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+
+function send(message) {
+  const body = JSON.stringify(message);
+  process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
+}
+
+let buffer = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const headerEnd = buffer.indexOf("\\r\\n\\r\\n");
+    if (headerEnd < 0) return;
+    const header = buffer.subarray(0, headerEnd).toString();
+    const match = /Content-Length: (\\d+)/i.exec(header);
+    if (!match) return;
+    const length = Number(match[1]);
+    if (buffer.length < headerEnd + 4 + length) return;
+    const body = buffer.subarray(headerEnd + 4, headerEnd + 4 + length).toString();
+    buffer = buffer.subarray(headerEnd + 4 + length);
+    handle(JSON.parse(body));
+  }
+});
+
+function handle(message) {
+  const isRequest = message.id !== undefined;
+  if (message.method === "initialize") {
+    if (mode === "silent") return;
+    if (mode === "die-init") { process.exit(3); }
+    send({ jsonrpc: "2.0", id: message.id, result: { capabilities: {} } });
+    return;
+  }
+  if (mode === "die-after-init" && message.method === "textDocument/documentSymbol") {
+    process.exit(3);
+  }
+  if (isRequest && mode === "silent-after-init") return;
+}
+process.stdin.resume();
+`);
+  const config = {
+    languages: {
+      stub: {
+        server: process.execPath,
+        args: [path.join(dir, 'stub.mjs'), mode],
+        detect: ['stub.marker'],
+        extensions: ['.stub'],
+        symbolKindMap: { function: 'function' },
+        roots: [],
+      },
+    },
+    limits: { requestTimeoutMs: 300, initializeTimeoutMs: 300, buildBudgetMs: 8000, maxConsecutiveTimeouts: 3 },
+  };
+  await fs.writeFile(path.join(dir, 'pi-symbol-index.json'), JSON.stringify(config, null, 2));
+  return { extensionDir: dir, pidFile };
+}
+
+/** A project directory carrying the stub language marker and `count` source files. */
+async function makeStubProject(count: number): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sym_test_stubproj_'));
+  await fs.writeFile(path.join(dir, 'stub.marker'), '');
+  for (let i = 0; i < count; i++) {
+    await fs.writeFile(path.join(dir, `file${i}.stub`), `symbol ${i}\n`);
+  }
+  return dir;
+}
+
+async function readPid(pidFile: string): Promise<number | undefined> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try {
+      return Number(await fs.readFile(pidFile, 'utf-8'));
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  return undefined;
+}
+
+async function processIsGone(pid: number, timeoutMs = 4000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
 async function cleanup(): Promise<void> {
-  try { await fs.rm(TEST_ROOT, { recursive: true, force: true }); } catch {}
-  try { await fs.rm(path.join(os.tmpdir(), 'pi-symbol-index-ts-test-*'), { recursive: true, force: true }); } catch {}
+  for (const pattern of ['pi-symbol-index-test-', 'pi-symbol-index-ts-test-', 'sym_test_']) {
+    let entries: string[] = [];
+    try { entries = await fs.readdir(os.tmpdir()); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.startsWith(pattern)) continue;
+      try { await fs.rm(path.join(os.tmpdir(), entry), { recursive: true, force: true }); } catch {}
+    }
+  }
 }
 
 function assert(cond: boolean, msg: string): void {
@@ -90,17 +213,24 @@ function registerTools(): Record<string, any> {
   return tools;
 }
 
-// Minimal ToolCallContext for the tools exercised here (only ui.setStatus/ui.notify are used).
+// Minimal tool context. `cwd` is the session directory the tools resolve the project from.
 const toolCtx = {
   hasUI: false,
+  cwd: TEST_ROOT,
   ui: { setStatus: () => {}, notify: () => {}, select: async () => undefined },
 } as any;
 
+interface CallOptions {
+  cwd?: string;
+  signal?: AbortSignal;
+}
+
 // Calls a registered tool and reports whether it rejected, and with what.
-async function callTool(name: string, params: unknown): Promise<{ error?: any; result?: any }> {
+async function callTool(name: string, params: unknown, options: CallOptions = {}): Promise<{ error?: any; result?: any }> {
   const tools = registerTools();
+  const ctx = { ...toolCtx, ...(options.cwd ? { cwd: options.cwd } : {}) };
   try {
-    const result = await tools[name].execute('test-call', params, new AbortController().signal, async () => {}, toolCtx);
+    const result = await tools[name].execute('test-call', params, options.signal ?? new AbortController().signal, async () => {}, ctx);
     return { result };
   } catch (error: any) {
     return { error }
@@ -144,6 +274,7 @@ async function main(): Promise<void> {
     const index = JSON.parse(await fs.readFile(idxPath, 'utf-8'));
     assertEq(index.version, 1, 'version');
     assertEq(index.projectRoot, TEST_ROOT, 'projectRoot');
+    assertEq(index.language, 'go', 'language');
     assert(typeof index.buildTs === 'string' && new Date(index.buildTs).getTime() > 0, 'buildTs is date');
     const files = Object.keys(index.files).sort();
     assertEq(files.sort(), ['pkg/math/math.go', 'src/main.go'], 'files');
@@ -179,40 +310,55 @@ async function main(): Promise<void> {
     assertEq(fileLines[sym!.lineRange[1] - 1].trim(), '}', 'Add ends at brace on line range.end');
   });
 
-  // -- Test 5: reference usages populated --
-  await run('usages list filled with reference locations', async () => {
+  // -- Test 5: definitions carry the identifier position, no compile-time usage work --
+  await run('build records the identifier position for every symbol', async () => {
     const index = await readIndex(TEST_ROOT);
-    const symbols: any[] = index!.files['pkg/math/math.go'].symbols;
-    const add = symbols.find((s: any) => s.name === 'Add');
-    const mul = symbols.find((s: any) => s.name === 'Multiply');
-    assert(add.usages.length > 0, `Add should have usages, got ${JSON.stringify(add.usages)}`);
-    assert(mul.usages.length > 0, `Multiply should have usages, got ${JSON.stringify(mul.usages)}`);
-    for (const u of add.usages) {
-      assert(u.file.endsWith('main.go'), `Add usage file ${u.file} doesn't end in main.go`);
-      assert(u.range[0] > 0, 'usage line > 0');
+    const add = (index!.files['pkg/math/math.go'].symbols as any[]).find((s: any) => s.name === 'Add');
+    assert(Array.isArray(add.selection), `Add selection: ${JSON.stringify(add.selection)}`);
+    assertEq(add.selection, [3, 5], 'Add identifier is at line 4 column 6, 0-based');
+    assert(add.usages.length === 0, 'a build does not resolve usages');
+    assert(add.enrichedAt === undefined, 'a build does not mark usages as resolved');
+  });
+
+  // -- Test 6: usages come from symbol_index_info, resolved on demand --
+  await run('symbol_index_info resolves usages through the language server', async () => {
+    const { error, result } = await callTool('symbol_index_info', { name: 'Add' }, { cwd: TEST_ROOT });
+    assert(error === undefined, `symbol_index_info failed: ${error?.message}`);
+    const payload = JSON.parse(result.content[0].text);
+    const add = payload.symbols.find((s: any) => s.name === 'Add');
+    assert(add !== undefined, 'Add returned');
+    assert(payload.projectRoot === TEST_ROOT, `projectRoot is ${payload.projectRoot}`);
+    assert(add.usages.length > 0, `Add should have usages, got ${JSON.stringify(add.usages)} and notes ${JSON.stringify(payload.notes)}`);
+    for (const usage of add.usages) {
+      assert(usage.file.endsWith('main.go'), `Add usage file ${usage.file} does not end in main.go`);
+      assert(usage.range[0] > 0, 'usage line > 0');
     }
   });
 
-  // -- Test 6: call hierarchy present --
-  await run('call hierarchy extracted for function symbols', async () => {
-    const index = await readIndex(TEST_ROOT);
-    const syms = index!.files['pkg/math/math.go'].symbols;
-    for (const sym of syms as any[]) {
-      assert(Array.isArray(sym.incomingCalls), `${sym.name} has incomingCalls array`);
-      assert(Array.isArray(sym.outgoingCalls), `${sym.name} has outgoingCalls array`);
-    }
-  });
-
-  // -- Test 7: call hierarchy identifies callers from main.go --
-  await run('call hierarchy identifies callers from main.go', async () => {
-    const index = await readIndex(TEST_ROOT);
-    const mul = (index!.files['pkg/math/math.go'].symbols as any[])
-      .find((s: any) => s.name === 'Multiply');
+  // -- Test 7: call hierarchy comes from the same enrichment pass --
+  await run('symbol_index_info resolves incoming calls', async () => {
+    const { error, result } = await callTool('symbol_index_info', { name: 'Multiply' }, { cwd: TEST_ROOT });
+    assert(error === undefined, `symbol_index_info failed: ${error?.message}`);
+    const payload = JSON.parse(result.content[0].text);
+    const mul = payload.symbols.find((s: any) => s.name === 'Multiply');
+    assert(Array.isArray(mul.incomingCalls), 'incomingCalls is an array');
     const incomingFiles = mul.incomingCalls.map((c: any) => c.file);
-    assert(incomingFiles.some(f => f.includes('main.go')), `Multiply incoming calls should include main.go: ${JSON.stringify(incomingFiles)}`);
+    assert(incomingFiles.some((f: string) => f.includes('main.go')), `Multiply incoming calls should include main.go: ${JSON.stringify(incomingFiles)}`);
   });
 
-  // -- Test 8: src/main.go symbols --
+  // -- Test 8: enrichment is cached in the index --
+  await run('enriched usages are cached instead of re-resolved', async () => {
+    const before = await readIndex(TEST_ROOT);
+    const cachedAdd = (before!.files['pkg/math/math.go'].symbols as any[]).find((s: any) => s.name === 'Add');
+    assert(typeof cachedAdd.enrichedAt === 'string', 'Add carries enrichedAt after the lookup');
+
+    const { result } = await callTool('symbol_index_info', { name: 'Add' }, { cwd: TEST_ROOT });
+    const payload = JSON.parse(result.content[0].text);
+    assert(payload.notes.every((n: string) => !n.includes('Resolved usages')), `second lookup should hit the cache: ${JSON.stringify(payload.notes)}`);
+    assert(payload.symbols[0].usages.length > 0, 'cached usages still returned');
+  });
+
+  // -- Test 9: src/main.go symbols --
   await run('src/main.go has Calculator struct and Calculator.Run method', async () => {
     const index = await readIndex(TEST_ROOT);
     const syms = index!.files['src/main.go'].symbols;
@@ -223,7 +369,7 @@ async function main(): Promise<void> {
     assert(["struct", "interface"].includes(calcKind), `Calculator kind is ${calcKind}, expected struct/interface`);
   });
 
-  // -- Test 9: block hashing --
+  // -- Test 10: block hashing --
   await run('block hashes are consistent SHA256 across reads', async () => {
     const index = await readIndex(TEST_ROOT);
     assert(index!.blocks.length > 0, 'index has blocks');
@@ -242,17 +388,17 @@ async function main(): Promise<void> {
     }
   });
 
-  // -- Test 10: index rebuild produces consistent structure --
+  // -- Test 11: index rebuild produces consistent structure --
   await run('rebuilding index produces consistent structure', async () => {
     const before = await readIndex(TEST_ROOT);
     await buildIndex(TEST_ROOT, __dirname);
     const after = await readIndex(TEST_ROOT);
-    assertEq(before!.files, after!.files, 'Files structure matches rebuild');
+    assertEq(Object.keys(before!.files).sort(), Object.keys(after!.files).sort(), 'Files structure matches rebuild');
     assert(before!.blocks.length === after!.blocks.length, 'Block count matches rebuild');
     assert(after!.buildTs !== undefined, 'rebuild sets new buildTs');
   });
 
-  // -- Test 11: hash mismatch detection --
+  // -- Test 12: hash mismatch detection --
   await run('hash mismatch detection on external modification', async () => {
     const mathGo = path.join(TEST_ROOT, 'pkg/math/math.go');
     const orig = await fs.readFile(mathGo, 'utf-8');
@@ -262,7 +408,7 @@ async function main(): Promise<void> {
     const mathBlocks = index!.blocks.filter((b: any) => b.file.includes('math.go'));
     for (const block of mathBlocks) {
       const textLines = (await fs.readFile(mathGo, 'utf-8')).split('\n');
-      const blockText = textLines.slice(block.startLine - 1, block!.endLine as number - 1).join('\n') + '\n';
+      const blockText = textLines.slice((block as any).startLine - 1, (block as any).endLine - 1).join('\n') + '\n';
       const currentHash = sha256(blockText);
       assert(currentHash !== (block.hash as string), `Hash should differ for ${block.file}:${(block as any).startLine}`);
     }
@@ -273,8 +419,9 @@ async function main(): Promise<void> {
     assert(currentHash.length >= 64, 'after restore hash is valid');
   });
 
-  // -- Test 12: no unknown symbol kinds --
+  // -- Test 13: no unknown symbol kinds --
   await run('no unknown symbol kinds in index', async () => {
+    await buildIndex(TEST_ROOT, __dirname);
     const index = await readIndex(TEST_ROOT);
     let anyUnknown = false;
     for (const key of Object.keys(index!.files)) {
@@ -285,10 +432,8 @@ async function main(): Promise<void> {
     assert(!anyUnknown, 'no unknown symbol kinds');
   });
 
-  // -- Test 13: TypeScript index via config-driven detection --
+  // -- Test 14: TypeScript index via compiler API --
   await run('buildIndex produces valid TypeScript project index', async () => {
-    // Requires typescript-language-server to be installed globally or locally
-    // Fallback to compiler API if LSP server not found
     await buildIndex(tsRoot, __dirname);
     const idxPath = path.join(tsRoot, INDEX_DIR, 'symbols.json');
     assert(await fs.access(idxPath).then(() => true), 'TS symbols.json should exist');
@@ -298,10 +443,9 @@ async function main(): Promise<void> {
     assert(Object.keys(index.files).length > 0, 'TS files present');
   });
 
-  // -- Test 14: TypeScript symbols extracted --
+  // -- Test 15: TypeScript symbols extracted --
   await run('TypeScript symbols extracted from index.ts', async () => {
     const index = await readIndex(tsRoot);
-    // Find the file that contains User interface
     let syms: any[] = [];
     for (const file of Object.keys(index!.files)) {
       if (index!.files[file].symbols.some((s: any) => s.name === 'User')) {
@@ -315,7 +459,7 @@ async function main(): Promise<void> {
     assert(names.includes('UserService'), `TS symbols: ${JSON.stringify(names)}`);
   });
 
-  // -- Test 15: config-driven detection works --
+  // -- Test 16: config-driven detection works --
   await run('config-driven language detection picks correct language', async () => {
     const goIndex = await readIndex(TEST_ROOT);
     const tsIndex = await readIndex(tsRoot);
@@ -323,22 +467,40 @@ async function main(): Promise<void> {
     assertEq(tsIndex!.languages, ['typescript-language-server'], 'TS detected via config');
   });
 
-  // -- Test 16: config file exists in extension directory --
+  // -- Test 17: config file exists in extension directory --
   await run('config file exists in extension directory', async () => {
     const configPath = path.join(__dirname, 'pi-symbol-index.json');
     assert(await fs.access(configPath).then(() => true), 'pi-symbol-index.json exists');
     const config = JSON.parse(await fs.readFile(configPath, 'utf-8'));
     assert(Object.keys(config.languages).length >= 5, 'config has at least 5 languages');
-    assert('gopls' in config.languages || 'go' in config.languages, 'go config present');
+    assert('go' in config.languages, 'go config present');
+    assertEq(config.languages.go.roots, ['go.mod'], 'go declares its nested module marker');
   });
 
-  // -- Test 17: per-file mtime tracking --
+  // -- Test 18: per-file mtime tracking --
   await run('per-file mtime tracking', testPerFileMtime);
   await run('symbol name lookup matches Go receiver names', testSymbolNameMatches);
   await run('identifier column skips longer words and receivers', testFindIdentifierColumn);
   await run('symbol_index_build rejects a directory with no language markers', testBuildRejectsNoLanguage);
   await run('stale index refresh rejects when language markers were removed', testRefreshRejectsWhenMarkersGone);
   await run('TypeScript compiler resolver prefers the indexed project copy', testTypeScriptResolver);
+
+  // -- Issue 31: the session cwd decides the root, not the process cwd --
+  await run('tools index the project at the session cwd, not the process cwd', testSessionCwdWins);
+  await run('a parent with one marked child narrows to that child', testNarrowToOnlyChild);
+  await run('a parent with several marked children names the candidates', testAmbiguousParent);
+  await run('the walk skips VCS, vendor and dependency trees', testWalkSkipsNoiseTrees);
+
+  // -- Issue 31: a stalled or dying server can never hang the build --
+  await run('nested members are indexed with their container', testNestedMembers);
+  await run('symbol_index_replace_block rewrites a block and rehashes it', testReplaceBlock);
+  await run('a file argument outside the project root is refused', testFileOutsideRoot);
+  await run('the file cap truncates the index and is remembered', testFileCap);
+
+  await run('a server that never answers fails the build instead of hanging', testSilentServerTimesOut);
+  await run('a server that stalls mid-build stops after the timeout limit', testStalledServerStops);
+  await run('a server that exits mid-build rejects the pending request', testDyingServerRejects);
+  await run('an aborted build stops promptly and writes no index', testAbortedBuild);
 
   // -- Tear down --
   await cleanup();
@@ -360,28 +522,20 @@ async function main(): Promise<void> {
 
 await main();
 
-// Test 17: per-file mtime tracking
+// Test 18: per-file mtime tracking
 async function testPerFileMtime() {
-  const testDir = path.join(os.tmpdir(), "sym_test_mtime");
-  await fs.rm(testDir, { recursive: true, force: true });
-  await fs.mkdir(path.join(testDir, "src"), { recursive: true });
-
-  await fs.writeFile(path.join(testDir, "go.mod"), "module test\n\ngo 1.21\n");
-  await fs.writeFile(path.join(testDir, "src/main.go"), `package main
-
-func Add(a, b int) int {
-	return a + b
-}
-`);
-
-  await buildIndex(testDir, __dirname);
-
-  const index = await readIndex(testDir);
-  assert(index, "index exists");
-  assert(Object.keys(index.buildMtimes).length > 0, "buildMtimes populated");
+  const testDir = await makeGoProject('mtime');
+  try {
+    await buildIndex(testDir, __dirname);
+    const index = await readIndex(testDir);
+    assert(index !== null, 'index exists');
+    assert(Object.keys(index!.buildMtimes).length > 0, 'buildMtimes populated');
+  } finally {
+    await fs.rm(testDir, { recursive: true, force: true });
+  }
 }
 
-// Test 18: Go methods are stored as "(*Recv).Name"; queries may use the bare name or "Recv.Name"
+// Test 19: Go methods are stored as "(*Recv).Name"; queries may use the bare name or "Recv.Name"
 async function testSymbolNameMatches() {
   assert(symbolNameMatches('(*Calculator).Run', 'Run'), 'bare name matches method');
   assert(symbolNameMatches('(*Calculator).Run', 'Calculator.Run'), 'Recv.Name matches method');
@@ -393,7 +547,7 @@ async function testSymbolNameMatches() {
   assert(!symbolNameMatches('(*Runner).Run', 'Calculator.Run'), 'other receiver does not match');
 }
 
-// Test 19: reference position must point at the identifier, not the start of the line
+// Test 20: reference position must point at the identifier, not the start of the line
 async function testFindIdentifierColumn() {
   assertEq(findIdentifierColumn('func (r *Runner) Run(x int) int {', 'Run'), 17, 'method name after receiver');
   assertEq(findIdentifierColumn('func Run() {', 'Run'), 5, 'plain function name');
@@ -401,12 +555,11 @@ async function testFindIdentifierColumn() {
   assertEq(findIdentifierColumn('func (r *Runner) Stop() {', 'Run'), -1, 'receiver prefix is not a match');
 }
 
-// Test 20: an explicit build of an unsupported directory must not report success
+// Test 21: an explicit build of an unsupported directory must not report success
 async function testBuildRejectsNoLanguage() {
-  const emptyDir = path.join(os.tmpdir(), 'sym_test_nolang_build');
-  await fs.rm(emptyDir, { recursive: true, force: true });
-  await fs.mkdir(path.join(emptyDir, 'src'), { recursive: true });
+  const emptyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sym_test_nolang_build_'));
   try {
+    await fs.mkdir(path.join(emptyDir, 'src'), { recursive: true });
     const { error, result } = await callTool('symbol_index_build', { target: emptyDir });
     assert(error !== undefined, `symbol_index_build should reject, got: ${JSON.stringify(result?.content)}`);
     assert(/No supported language detected/.test(error.message), `clear message, got: ${error.message}`);
@@ -417,32 +570,24 @@ async function testBuildRejectsNoLanguage() {
   }
 }
 
-// Test 21: refreshing an index whose project markers vanished must not dereference a null language config
+// Test 22: refreshing an index whose project markers vanished must not dereference a null language config
 async function testRefreshRejectsWhenMarkersGone() {
-  const dir = path.join(os.tmpdir(), 'sym_test_nolang_refresh');
-  await fs.rm(dir, { recursive: true, force: true });
-  await fs.mkdir(path.join(dir, 'src'), { recursive: true });
-  await fs.writeFile(path.join(dir, 'go.mod'), 'module nolang-test\n\ngo 1.21\n');
-  await fs.writeFile(path.join(dir, 'src/main.go'), 'package main\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n');
-
-  await buildIndex(dir, __dirname);
-  assert(await readIndex(dir), 'index built while go.mod exists');
-
-  // Make src/main.go newer than the index, then remove the only language marker.
-  const future = new Date(Date.now() + 60_000);
-  await fs.utimes(path.join(dir, 'src/main.go'), future, future);
-  await fs.rm(path.join(dir, 'go.mod'));
-
-  // getWorkspace() resolves from process.cwd(), so run the tool from the temp project.
-  const prevCwd = process.cwd();
-  process.chdir(dir);
+  const dir = await makeGoProject('nolang_refresh');
   try {
-    const { error } = await callTool('symbol_index_symbols', {});
+    await buildIndex(dir, __dirname);
+    assert((await readIndex(dir)) !== null, 'index built while go.mod exists');
+
+    // Make main.go newer than the index, then remove the only language marker. The existing index
+    // keeps the root resolvable, so the failure has to come from the staleness check.
+    const future = new Date(Date.now() + 60_000);
+    await fs.utimes(path.join(dir, 'main.go'), future, future);
+    await fs.rm(path.join(dir, 'go.mod'));
+
+    const { error } = await callTool('symbol_index_symbols', {}, { cwd: dir });
     assert(error !== undefined, 'symbol_index_symbols should reject when the markers are gone');
     assert(/No supported language detected/.test(error.message), `clear message, got: ${error.message}`);
     assert(!(error instanceof TypeError), `Error, not ${error.constructor.name}: ${error.message}`);
   } finally {
-    process.chdir(prevCwd);
     await fs.rm(dir, { recursive: true, force: true });
   }
 }
@@ -499,4 +644,276 @@ async function testTypeScriptResolver() {
   for (const dir of [localRoot, shimRoot, bareRoot]) await fs.rm(dir, { recursive: true, force: true });
 }
 
+// Issue 31: the session cwd is the project the tools work on, whatever the Pi process started in.
+async function testSessionCwdWins() {
+  const project = await makeGoProject('sessioncwd');
+  const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), 'sym_test_elsewhere_'));
+  try {
+    const { error, result } = await callTool('symbol_index_build', {}, { cwd: project });
+    assert(error === undefined, `build from the session cwd failed: ${error?.message}`);
+    const text = result.content[0].text as string;
+    assert(text.includes(project), `result should name the project root: ${text}`);
+    const index = await readIndex(project);
+    assert(index !== null, `index written to ${project}`);
+    assert(await fs.access(path.join(elsewhere, INDEX_DIR)).then(() => false, () => true), 'nothing written to the unrelated directory');
+  } finally {
+    await fs.rm(project, { recursive: true, force: true });
+    await fs.rm(elsewhere, { recursive: true, force: true });
+  }
+}
 
+// A parent holding exactly one marked project is the launch-directory case from the issue.
+async function testNarrowToOnlyChild() {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'sym_test_narrow_'));
+  const child = path.join(parent, 'the-project');
+  try {
+    await fs.mkdir(child, { recursive: true });
+    await fs.writeFile(path.join(child, 'go.mod'), 'module narrowed\n\ngo 1.21\n');
+    await fs.writeFile(path.join(child, 'main.go'), 'package main\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n');
+
+    const { error, result } = await callTool('symbol_index_build', {}, { cwd: parent });
+    assert(error === undefined, `build from the parent failed: ${error?.message}`);
+    const text = result.content[0].text as string;
+    assert(text.includes(child), `result should name the resolved child: ${text}`);
+    assert((await readIndex(child)) !== null, 'index written inside the child project');
+    assert(
+      await fs.access(path.join(parent, INDEX_DIR)).then(() => false, () => true),
+      'no index written at the parent',
+    );
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+}
+
+async function testAmbiguousParent() {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'sym_test_ambiguous_'));
+  try {
+    for (const name of ['alpha', 'beta']) {
+      const dir = path.join(parent, name);
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, 'go.mod'), `module ${name}\n\ngo 1.21\n`);
+      await fs.writeFile(path.join(dir, 'main.go'), `package ${name}\n\nfunc Run() {}\n`);
+    }
+    const { error, result } = await callTool('symbol_index_build', {}, { cwd: parent });
+    assert(error !== undefined, `ambiguous parent should reject, got: ${JSON.stringify(result?.content)}`);
+    assert(/contains 2 projects/.test(error.message), `names the count, got: ${error.message}`);
+    assert(error.message.includes('alpha') && error.message.includes('beta'), `names both candidates, got: ${error.message}`);
+    assert(/pass target/i.test(error.message), `tells the caller what to do, got: ${error.message}`);
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+}
+
+async function testWalkSkipsNoiseTrees() {
+  const dir = await makeGoProject('walkbounds');
+  try {
+    for (const ignored of ['.git', 'vendor', 'node_modules']) {
+      await fs.mkdir(path.join(dir, ignored), { recursive: true });
+      await fs.writeFile(path.join(dir, ignored, 'noise.go'), 'package noise\n\nfunc Noise() {}\n');
+    }
+    const report = await buildIndex(dir, __dirname);
+    const index = await readIndex(dir);
+    assert(index !== null, 'index exists');
+    assertEq(Object.keys(index!.files), ['main.go'], 'only the project source is indexed');
+    const skipped = report.skipped.map((entry) => entry.dir).sort();
+    assertEq(skipped, ['.git', 'node_modules', 'vendor'], 'skipped directories are reported');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// A server that nests members under their parent must not lose them: the index is flat, so children
+// are collected with the parent name as container.
+async function testNestedMembers() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sym_test_nested_'));
+  try {
+    await fs.writeFile(path.join(dir, 'go.mod'), 'module nested\n\ngo 1.21\n');
+    await fs.writeFile(
+      path.join(dir, 'main.go'),
+      'package nested\n\ntype Point struct {\n\tX int\n\tY int\n}\n\nfunc (p Point) Sum() int {\n\treturn p.X + p.Y\n}\n',
+    );
+    await buildIndex(dir, __dirname);
+    const index = await readIndex(dir);
+    assert(index !== null, 'index exists');
+    const symbols = index!.files['main.go'].symbols;
+    const byName = new Map(symbols.map((symbol) => [symbol.name, symbol]));
+    assert(byName.has('Point'), `Point indexed: ${JSON.stringify([...byName.keys()])}`);
+    const x = byName.get('X');
+    assert(x !== undefined, `struct field X indexed: ${JSON.stringify([...byName.keys()])}`);
+    assertEq(x!.kind, 'field', 'X is a field');
+    assertEq(x!.container, 'Point', 'X carries its struct as container');
+    const sum = byName.get('(Point).Sum');
+    assert(sum !== undefined, `method indexed with its receiver: ${JSON.stringify([...byName.keys()])}`);
+    assertEq(sum!.kind, 'method', 'Sum is a method');
+    assert(symbolNameMatches('(Point).Sum', 'Sum'), 'the bare name still matches the method');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function testReplaceBlock() {
+  const dir = await makeGoProject('replace');
+  try {
+    const listed = await callTool('symbol_index_list_blocks', {}, { cwd: dir });
+    assert(listed.error === undefined, `list_blocks failed: ${listed.error?.message}`);
+    const blocks = JSON.parse(listed.result.content[0].text);
+    const block = blocks.find((entry: any) => entry.file === 'main.go');
+    assert(block !== undefined, `main.go has a block: ${JSON.stringify(blocks)}`);
+
+    const newText = 'func Add(a, b int) int {\n\treturn a + b + 1\n}';
+    const replaced = await callTool('symbol_index_replace_block', { file: 'main.go', shortId: block.shortId, newText }, { cwd: dir });
+    assert(replaced.error === undefined, `replace_block failed: ${replaced.error?.message}`);
+
+    const content = await fs.readFile(path.join(dir, 'main.go'), 'utf-8');
+    assert(content.includes('a + b + 1'), `file rewritten: ${content}`);
+
+    const index = await readIndex(dir);
+    const updated = index!.blocks.find((entry) => entry.file === 'main.go');
+    assert(updated !== undefined, 'block still indexed');
+    assertEq(updated!.hash, sha256(newText + '\n'), 'block hash matches the new text');
+
+    // The replacement rehashes the block, so the shortId from before no longer names anything.
+    const stale = await callTool('symbol_index_replace_block', { file: 'main.go', shortId: block.shortId, newText }, { cwd: dir });
+    assert(stale.error !== undefined, 'the old shortId must be refused after the file changed');
+    assert(/not found/i.test(stale.error.message), `names the missing block, got: ${stale.error.message}`);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function testFileOutsideRoot() {
+  const dir = await makeGoProject('outsideroot');
+  try {
+    await buildIndex(dir, __dirname);
+    const { error } = await callTool('symbol_index_info', { name: 'Add', file: '../../etc/hosts' }, { cwd: dir });
+    assert(error !== undefined, 'a path outside the project must be refused');
+    assert(/outside the project root/.test(error.message), `clear message, got: ${error.message}`);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// A truncated index must stay truncated on the next call instead of rebuilding every time.
+async function testFileCap() {
+  const dir = await makeGoProject('filecap');
+  const config = JSON.parse(await fs.readFile(path.join(__dirname, 'pi-symbol-index.json'), 'utf-8'));
+  try {
+    for (const name of ['a', 'b', 'c']) {
+      await fs.writeFile(path.join(dir, `${name}.go`), `package main\n\nfunc ${name.toUpperCase()}() {}\n`);
+    }
+    config.limits = { ...config.limits, maxFiles: 2 };
+    const project = await detectProject(dir, config);
+    assert(project !== null, 'project detected');
+
+    const report = await ensureIndex(project!, undefined, { config });
+    assert(report !== null, 'first call builds');
+    assertEq(report!.truncated, true, 'cap reported');
+    assertEq(Object.keys((await readIndex(dir))!.files).length, 2, 'cap respected');
+
+    const again = await ensureIndex(project!, undefined, { config });
+    assertEq(again, null, 'a truncated index is not rebuilt on every call');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function testSilentServerTimesOut() {
+  const { extensionDir, pidFile } = await makeStubServer('silent');
+  const project = await makeStubProject(1);
+  try {
+    const started = Date.now();
+    let error: any;
+    try {
+      await buildIndex(project, extensionDir);
+    } catch (thrown) {
+      error = thrown;
+    }
+    const elapsed = Date.now() - started;
+    assert(error !== undefined, 'a server that never answers must fail the build');
+    assert(/initialize/i.test(error.message), `names the handshake, got: ${error.message}`);
+    assert(elapsed < 5000, `build returned in ${elapsed} ms, expected under 5000`);
+    assert(
+      await fs.access(path.join(project, INDEX_DIR)).then(() => false, () => true),
+      'no index written when the server never answered',
+    );
+
+    const pid = await readPid(pidFile);
+    assert(pid !== undefined, 'stub server started');
+    assert(await processIsGone(pid!), 'the stalled server process was killed');
+  } finally {
+    await fs.rm(project, { recursive: true, force: true });
+    await fs.rm(extensionDir, { recursive: true, force: true });
+  }
+}
+
+async function testStalledServerStops() {
+  const { extensionDir } = await makeStubServer('silent-after-init');
+  const project = await makeStubProject(20);
+  try {
+    const started = Date.now();
+    let error: any;
+    try {
+      await buildIndex(project, extensionDir);
+    } catch (thrown) {
+      error = thrown;
+    }
+    const elapsed = Date.now() - started;
+    assert(error !== undefined, 'a stalled server must fail the build');
+    assert(elapsed < 5000, `build returned in ${elapsed} ms, expected under 5000 for 20 files`);
+    assert(/timed out|No symbols/i.test(error.message), `names the timeout, got: ${error.message}`);
+  } finally {
+    await fs.rm(project, { recursive: true, force: true });
+    await fs.rm(extensionDir, { recursive: true, force: true });
+  }
+}
+
+async function testDyingServerRejects() {
+  const { extensionDir } = await makeStubServer('die-after-init');
+  const project = await makeStubProject(5);
+  try {
+    const started = Date.now();
+    let error: any;
+    try {
+      await buildIndex(project, extensionDir);
+    } catch (thrown) {
+      error = thrown;
+    }
+    const elapsed = Date.now() - started;
+    assert(error !== undefined, 'a server that exits must fail the build');
+    assert(/exited/i.test(error.message), `names the exit, got: ${error.message}`);
+    assert(elapsed < 3000, `build returned in ${elapsed} ms, expected well under 3000`);
+  } finally {
+    await fs.rm(project, { recursive: true, force: true });
+    await fs.rm(extensionDir, { recursive: true, force: true });
+  }
+}
+
+async function testAbortedBuild() {
+  const { extensionDir, pidFile } = await makeStubServer('silent-after-init');
+  const project = await makeStubProject(20);
+  const controller = new AbortController();
+  try {
+    setTimeout(() => controller.abort(), 120);
+    const started = Date.now();
+    let error: any;
+    try {
+      await buildIndex(project, extensionDir, undefined, { signal: controller.signal });
+    } catch (thrown) {
+      error = thrown;
+    }
+    const elapsed = Date.now() - started;
+    assert(error !== undefined, 'an aborted build must reject');
+    assert(error instanceof AbortedError, `abort error, got: ${error?.constructor?.name} ${error?.message}`);
+    assert(elapsed < 3000, `build returned in ${elapsed} ms, expected under 3000`);
+    assert(
+      await fs.access(path.join(project, INDEX_DIR)).then(() => false, () => true),
+      'no index written for an aborted build',
+    );
+    const pid = await readPid(pidFile);
+    assert(pid !== undefined, 'stub server started');
+    assert(await processIsGone(pid!), 'the server of an aborted build was killed');
+  } finally {
+    await fs.rm(project, { recursive: true, force: true });
+    await fs.rm(extensionDir, { recursive: true, force: true });
+  }
+}

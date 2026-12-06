@@ -6,12 +6,19 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "outDir": "out",
-    "rootDir": ".",
-    "declaration": true,
-    "resolveJsonModule": true,
-    "sourceMap": true
+    "noEmit": true,
+    "allowImportingTsExtensions": true
   },
-  "include": ["index.ts"],
-  "exclude": ["test.test.ts", "node_modules"]
+  "include": [
+    "index.ts",
+    "build.ts",
+    "config.ts",
+    "lsp.ts",
+    "project.ts",
+    "symbols.ts",
+    "types.ts",
+    "typescript.ts",
+    "walk.ts",
+    "test.test.ts"
+  ]
 }

@@ -20,7 +20,7 @@ The badge on each row says how much of my own work the extension has carried. ![
 | [pi-skill-reminder](pi-skill-reminder/) | ![Experimental][experimental-badge] | Names the skill rules a compaction dropped, so the model re-reads in full the ones its task needs |
 | [pi-commit-attribution](pi-commit-attribution/) | ![Experimental][experimental-badge] | Adds the `Assisted-by:` trailer to commits an agent makes, through a hook directory Pi owns, leaving every repository untouched |
 
-pi-symbol-index is demoted from daily driver rather than newly written. `symbol_index_build` can hang a session outright when Pi was launched outside the project it should scan, and the models driving it have not taken to the tools often enough to depend on them. Tracked in [#31](https://github.com/icedream/pi-extensions/issues/31).
+pi-symbol-index is demoted from daily driver rather than newly written: the models driving it have not taken to the tools often enough to depend on them. [#31](https://github.com/icedream/pi-extensions/issues/31) used to add a second reason, a build that could hang a session launched outside the project it should scan; that is fixed.
 
 [daily-badge]: https://img.shields.io/badge/daily%20driver-%20?style=flat-square&color=44bb00
 [experimental-badge]: https://img.shields.io/badge/experimental-%20?style=flat-square&color=feb042
