@@ -493,6 +493,9 @@ async function main(): Promise<void> {
 
   // -- Issue 31: a stalled or dying server can never hang the build --
   await run('nested members are indexed with their container', testNestedMembers);
+  await run('package-level variables and constants get their mapped kind', testGoVarAndConstKinds);
+  await run('TypeScript declarations get their mapped kind and container', () => testTypeScriptKinds(tsRoot));
+  await run('a relative file argument resolves against the project root', testRelativeFileParam);
   await run('symbol_index_replace_block rewrites a block and rehashes it', testReplaceBlock);
   await run('a file argument outside the project root is refused', testFileOutsideRoot);
   await run('the file cap truncates the index and is remembered', testFileCap);
@@ -748,6 +751,62 @@ async function testNestedMembers() {
     assert(symbolNameMatches('(Point).Sum', 'Sum'), 'the bare name still matches the method');
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// SymbolKind names are Variable and Constant; the Go config spells them "var" and "const", which the
+// lowercase lookup alone does not find.
+async function testGoVarAndConstKinds() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sym_test_kinds_'));
+  try {
+    await fs.writeFile(path.join(dir, 'go.mod'), 'module kinds\n\ngo 1.21\n');
+    await fs.writeFile(
+      path.join(dir, 'main.go'),
+      'package kinds\n\nvar GlobalCounter = 1\n\nconst Limit = 2\n\nfunc Touch() int {\n\treturn GlobalCounter + Limit\n}\n',
+    );
+    await buildIndex(dir, __dirname);
+    const index = await readIndex(dir);
+    assert(index !== null, 'index exists');
+    const byName = new Map(index!.files['main.go'].symbols.map((symbol) => [symbol.name, symbol]));
+    assertEq(byName.get('GlobalCounter')?.kind, 'variable', 'var maps to variable');
+    assertEq(byName.get('Limit')?.kind, 'constant', 'const maps to constant');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// The TypeScript path used to look up SyntaxKind names in a map keyed by language terms, so every
+// declaration came out as "unknown" and symbol_index_symbols filtered them all out.
+async function testTypeScriptKinds(tsRoot: string) {
+  const index = await readIndex(tsRoot);
+  assert(index !== null, 'index exists');
+  const symbols = Object.values(index!.files).flatMap((entry) => entry.symbols);
+  const byName = new Map(symbols.map((symbol) => [symbol.name, symbol]));
+  assertEq(byName.get('greet')?.kind, 'function', 'greet is a function');
+  assertEq(byName.get('User')?.kind, 'interface', 'User is an interface');
+  assertEq(byName.get('UserService')?.kind, 'class', 'UserService is a class');
+  assertEq(byName.get('add')?.kind, 'method', 'UserService.add is a method');
+  assertEq(byName.get('add')?.container, 'UserService', 'the method carries its class as container');
+  assert(!symbols.some((symbol) => symbol.kind === 'unknown'), `no unknown kinds: ${JSON.stringify(symbols.filter((symbol) => symbol.kind === 'unknown').map((symbol) => symbol.name))}`);
+}
+
+// A session started in a parent directory narrows to the child; a relative file path is relative to
+// that child, not to the session directory.
+async function testRelativeFileParam() {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'sym_test_relfile_'));
+  const child = path.join(parent, 'proj');
+  try {
+    await fs.mkdir(child, { recursive: true });
+    await fs.writeFile(path.join(child, 'go.mod'), 'module relfile\n\ngo 1.21\n');
+    await fs.writeFile(path.join(child, 'main.go'), 'package relfile\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n');
+
+    const { error, result } = await callTool('symbol_index_info', { name: 'Add', file: 'main.go' }, { cwd: parent });
+    assert(error === undefined, `lookup failed: ${error?.message}`);
+    const payload = JSON.parse(result.content[0].text);
+    assertEq(payload.projectRoot, child, 'narrowed root reported');
+    assert(payload.symbols.length > 0, 'Add found through the relative file argument');
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
   }
 }
 

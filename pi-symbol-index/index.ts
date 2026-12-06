@@ -9,7 +9,7 @@ import { Type } from "typebox";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { EXTENSION_DIR, loadConfig } from "./config.ts";
-import { buildIndex, enrichSymbols, ensureIndex, readIndex } from "./build.ts";
+import { buildProject, enrichSymbols, ensureIndex, readIndex } from "./build.ts";
 import { resolveToolRoot, withRootLock, writeIndexFile, type DetectedProject } from "./project.ts";
 import { crc32, sha256, symbolNameMatches, toBase36 } from "./symbols.ts";
 import type { BuildReport, IndexSymbol, RebuildHooks } from "./types.ts";
@@ -147,14 +147,13 @@ function formatReport(report: BuildReport, cwd: string): string {
 }
 
 /**
- * Resolves a `file` argument against the project root.
+ * Resolves a `file` argument against the project root, which is what the index, the block hashes and
+ * the body reader all treat it as. Absolute paths pass through unchanged.
  *
- * Paths outside the root are refused: the index, the block hashes and the body reader all treat the
- * value as relative to the root, so an escaping path would otherwise be indexed under a key that
- * points outside the project.
+ * Paths outside the root are refused rather than indexed under a key that points outside the project.
  */
-function normalizeFileParam(file: string, cwd: string, projectRoot: string): string {
-  const absolute = path.resolve(cwd, file);
+function normalizeFileParam(file: string, projectRoot: string): string {
+  const absolute = path.resolve(projectRoot, file);
   const relative = path.relative(projectRoot, absolute);
   if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
     throw new Error(`${file} is outside the project root ${projectRoot}. Pass a path inside the project.`);
@@ -204,7 +203,7 @@ export default function (pi: ExtensionAPI): void {
     execute: async (_id, params, signal, _onUpdate, ctx) => withStatus(ctx, async () => {
       const target = params?.target?.trim() || undefined;
       const { project } = await prepare(ctx, target);
-      const report = await buildIndex(project.projectRoot, undefined, hooksFor(ctx), { signal, project });
+      const report = await buildProject(project, hooksFor(ctx), { signal });
       return { content: [{ type: "text" as const, text: formatReport(report, ctx.cwd) }], details: undefined };
     }),
   });
@@ -229,7 +228,7 @@ export default function (pi: ExtensionAPI): void {
     execute: async (_id, params, signal, _onUpdate, ctx) => withStatus(ctx, async () => {
       if (!params?.name) throw new Error("Missing name parameter.");
       const { project } = await prepare(ctx, params.target);
-      const targetFile = params.file ? normalizeFileParam(params.file, ctx.cwd, project.projectRoot) : undefined;
+      const targetFile = params.file ? normalizeFileParam(params.file, project.projectRoot) : undefined;
       await ensureIndex(project, hooksFor(ctx), { signal }, targetFile);
 
       const index = await readIndex(project.projectRoot);
@@ -316,7 +315,7 @@ export default function (pi: ExtensionAPI): void {
       if (!params?.file || !params.shortId || typeof params.newText !== "string") throw new Error("Invalid parameters. Provide file, shortId, and newText as string fields.");
       const { project } = await prepare(ctx, params?.target);
       const projectRoot = project.projectRoot;
-      const file = normalizeFileParam(params.file, ctx.cwd, projectRoot);
+      const file = normalizeFileParam(params.file, projectRoot);
       await ensureIndex(project, hooksFor(ctx), { signal });
 
       const resolvedPath = path.resolve(path.join(projectRoot, file));
@@ -395,7 +394,7 @@ export default function (pi: ExtensionAPI): void {
       await ensureIndex(project, hooksFor(ctx), { signal });
       const index = await readIndex(project.projectRoot);
       if (!index) throw new Error(`No symbol index found for ${project.projectRoot}. Run symbol_index_build first.`);
-      const file = params?.file ? normalizeFileParam(params.file, ctx.cwd, project.projectRoot) : undefined;
+      const file = params?.file ? normalizeFileParam(params.file, project.projectRoot) : undefined;
       const blocks = file ? index.blocks.filter((b) => b.file === file) : index.blocks;
       const visible = blocks.map((b) => ({ file: b.file, lineRange: `${b.startLine}-${b.endLine}`, shortId: b.shortId }));
       return { content: [{ type: "text" as const, text: JSON.stringify(visible, null, 2) }], details: undefined };
@@ -416,7 +415,7 @@ export default function (pi: ExtensionAPI): void {
       await ensureIndex(project, hooksFor(ctx), { signal });
       const index = await readIndex(project.projectRoot);
       if (!index) throw new Error(`No symbol index found for ${project.projectRoot}. Run symbol_index_build first.`);
-      const file = params?.file ? normalizeFileParam(params.file, ctx.cwd, project.projectRoot) : undefined;
+      const file = params?.file ? normalizeFileParam(params.file, project.projectRoot) : undefined;
       const blocks = file ? index.blocks.filter((b) => b.file === file) : index.blocks;
 
       const groups = new Map<string, string[]>();

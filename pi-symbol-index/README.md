@@ -58,9 +58,9 @@ Finds blocks whose full content hash is identical, which is the copy-paste finge
 The root comes from the Pi session's cwd, not from where the process happened to start, and a `target` argument overrides it. Resolution order:
 
 1. A project marker in that directory (`go.mod`, `package.json`, ...).
-2. An existing `.pi-index/symbols.json` there, so a project stays resolvable after its marker file is removed.
-3. The nearest parent directory with a marker, up to 8 levels.
-4. Exactly one marked child directory, which is the case when Pi was started in a folder holding a single repository.
+2. The nearest parent directory with a marker, up to 8 levels, stopping at a repository root (`.git`) and never accepting the home directory.
+3. Exactly one marked child directory, which is the case when Pi was started in a folder holding a single repository.
+4. An existing `.pi-index/symbols.json` there, so a project stays resolvable after its marker file is removed. Consulted only when the directory has no marked child, so a stale index in a parent folder cannot hide the candidate list.
 5. Otherwise the call fails and names the candidate projects, rather than indexing one of thirty repositories in a parent folder.
 
 `file` arguments to the read tools are resolved against the resolved project root, so an absolute path from `symbol_index_info` output can be passed straight back.
@@ -176,6 +176,7 @@ The suite covers index build and read for Go and TypeScript, definitions with th
 - References may fail for symbols LSP servers don't fully resolve. A lookup that came back empty is cached with the rest of the enrichment, so a server that answered before its workspace finished loading looks like "no usages" until a file changes
 - A file whose extraction fails keeps no symbols and is not retried until it changes, so one unparsable file does not cost a language server start on every call
 - Call hierarchy may not be supported by all LSP servers
+- TypeScript indexing calls the compiler synchronously: a rebuild of a large TypeScript project holds the tool call until the compiler returns, and an abort takes effect only after it does
 - TypeScript indexing needs a `typescript` package that still ships the legacy JS compiler API, so typescript 7 in either the indexed project or the extension leaves TypeScript files unindexed
 
 ## Future work

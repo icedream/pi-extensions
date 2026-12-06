@@ -107,43 +107,51 @@ export async function extractSymbolsFromTsProgram(
       if (!contents.has(sourceFile.fileName) && !contents.has(path.join(workspaceFolder, fileName))) continue;
       const symbols: IndexSymbol[] = [];
 
-      const walk = (node: any, parent: any = null) => {
+      // The config maps language terms, not SyntaxKind names, so the node type decides the kind here.
+      const kindName = (term: string) => symbolKindMap[term] ?? term;
+      const kindFor = (node: any): string => {
+        if (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return kindName("function");
+        if (ts.isMethodDeclaration(node)) return kindName("method");
+        if (ts.isClassDeclaration(node)) return kindName("class");
+        if (ts.isInterfaceDeclaration(node)) return kindName("interface");
+        if (ts.isTypeAliasDeclaration(node)) return kindName("type");
+        if (ts.isEnumDeclaration(node)) return kindName("enum");
+        return "unknown";
+      };
+      const containerName = (node: any): string | undefined => {
+        for (let parent = node; parent; parent = parent.parent) {
+          if (typeof parent.name?.text === "string") return parent.name.text;
+        }
+        return undefined;
+      };
+
+      const walk = (node: any, parent: any) => {
         try {
-          const isNamed = node.name && (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isEnumDeclaration(node));
-          const isExpr = (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.name === undefined;
-          if (isNamed || isExpr) {
+          const isDeclaration = ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isClassDeclaration(node)
+            || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isEnumDeclaration(node);
+          const isExpression = (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.name === undefined;
+          if (isDeclaration || isExpression) {
             const start = node.getStart(sourceFile);
             const end = node.getEnd();
             const startLine = sourceFile.getLineAndCharacterOfPosition(start).line + 1;
             const endLine = sourceFile.getLineAndCharacterOfPosition(end).line + 1;
             const namePos = node.name && node.name.getStart ? sourceFile.getLineAndCharacterOfPosition(node.name.getStart(sourceFile)) : undefined;
-
-            let container: string | undefined;
-            let p = parent;
-            while (p) {
-              if (p.name && p.name.text) { container = p.name.text; break; }
-              p = (p as any)._parent;
-            }
-
-            const kind = isExpr
-              ? "function"
-              : symbolKindMap[String(ts.SyntaxKind[node.kind])] ?? "unknown";
             symbols.push({
-              name: isExpr ? "<anonymous>" : node.name.text,
-              kind,
+              name: isExpression ? "<anonymous>" : node.name.text,
+              kind: kindFor(node),
               file: fileName,
               lineRange: [startLine, endLine],
               selection: namePos ? [namePos.line, namePos.character] : [startLine - 1, 0],
-              container,
+              container: containerName(parent),
               usages: [],
               incomingCalls: [],
               outgoingCalls: [],
             });
           }
         } catch {}
-        ts.forEachChild(node, walk);
+        ts.forEachChild(node, (child: any) => walk(child, node));
       };
-      ts.forEachChild(sourceFile, walk);
+      ts.forEachChild(sourceFile, (child: any) => walk(child, sourceFile));
       result.files[fileName] = { status: "ok", symbols };
     }
   } catch (error: any) {

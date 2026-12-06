@@ -23,7 +23,7 @@ import { listProjectFiles } from "./walk.ts";
 import { SymbolKind } from "vscode-languageserver-types";
 
 /** Kinds whose usages and call hierarchy are worth resolving. */
-const ENRICHABLE_KINDS = ["function", "method", "interface", "struct"];
+const ENRICHABLE_KINDS = ["function", "method", "interface", "struct", "class"];
 /** Call hierarchy items resolved per symbol; gopls returns one per overload or interface implementation. */
 const MAX_CALL_HIERARCHY_ITEMS = 4;
 
@@ -46,9 +46,36 @@ interface DefinitionsResult {
   errors: string[];
 }
 
+/**
+ * Config spellings that are an abbreviation of the LSP kind name rather than its lowercase form.
+ * Go spells Variable as "var" and Constant as "const"; Rust spells EnumMember as "enum_variant".
+ */
+const KIND_ALIASES: Record<string, string> = {
+  variable: "var",
+  constant: "const",
+  enummember: "enum_variant",
+};
+
+function normalizeKindKey(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
 function symbolKindName(kind: number, symbolKindMap: Record<string, string>): string {
-  const key = Object.keys(SymbolKind).find((k) => (SymbolKind as unknown as Record<string, number>)[k] === kind) || String(kind);
-  return symbolKindMap[key.toLowerCase()] ?? symbolKindMap[key] ?? "unknown";
+  const name = Object.keys(SymbolKind).find((k) => (SymbolKind as unknown as Record<string, number>)[k] === kind);
+  if (!name) return symbolKindMap[String(kind)] ?? "unknown";
+
+  const direct = symbolKindMap[name] ?? symbolKindMap[name.toLowerCase()];
+  if (direct) return direct;
+
+  // snake_case kinds ("type_parameter" against TypeParameter) and the abbreviations above.
+  const wanted = normalizeKindKey(name);
+  for (const [key, value] of Object.entries(symbolKindMap)) {
+    if (normalizeKindKey(key) === wanted) return value;
+  }
+  const alias = KIND_ALIASES[wanted];
+  if (alias && symbolKindMap[alias]) return symbolKindMap[alias];
+
+  return "unknown";
 }
 
 function toIndexSymbol(raw: any, file: string, symbolKindMap: Record<string, string>, container?: string): IndexSymbol | null {
@@ -395,7 +422,13 @@ function raceSignal<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-async function buildOnce(project: DetectedProject, hooks?: RebuildHooks, options: BuildToolOptions = {}): Promise<BuildReport> {
+/**
+ * Builds `project`, joining a build of the same root that is already running.
+ *
+ * Each caller races its own signal, so a cancelled caller stops waiting without cancelling a build
+ * another caller is still waiting for.
+ */
+export async function buildProject(project: DetectedProject, hooks?: RebuildHooks, options: BuildToolOptions = {}): Promise<BuildReport> {
   const key = await fs.realpath(project.projectRoot).catch(() => path.resolve(project.projectRoot));
   let entry = inFlightBuilds.get(key);
   if (!entry) {
@@ -447,9 +480,9 @@ export async function ensureIndex(
   const langKey = index?.language ?? project.langKey;
   const lang = config.languages[langKey] ?? project.lang;
 
-  if (!index) return buildOnce(project, hooks, { ...options, limits });
+  if (!index) return buildProject(project, hooks, { ...options, limits });
   if (project.found !== "index" && index.language && index.language !== project.langKey) {
-    return buildOnce(project, hooks, { ...options, limits });
+    return buildProject(project, hooks, { ...options, limits });
   }
 
   // A single-file refresh checks one mtime instead of walking the tree.
@@ -481,7 +514,7 @@ export async function ensureIndex(
   // Restarting is only cheaper when the index is otherwise complete. After an interrupted build it
   // would index the same first files again on every call and never reach the rest.
   if (!index.incomplete && changed.files.length > 5 && changed.files.length > Object.keys(index.buildMtimes ?? {}).length / 2) {
-    return buildOnce(project, hooks, { ...options, limits });
+    return buildProject(project, hooks, { ...options, limits });
   }
 
   hooks?.onPartialStart?.();
