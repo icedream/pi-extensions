@@ -42,6 +42,7 @@
 
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import {
 	canDiscover,
@@ -83,6 +84,8 @@ interface LastDiscovery {
 	models: ChatModel[];
 	skipped: RejectedModel[];
 	fetchedAtMs: number;
+	/** The provider entry this list was fetched with, so an unchanged re-registration is recognizable. */
+	entry: ProviderEntry;
 }
 
 function toModelConfig(entry: ProviderEntry, model: DiscoveredModel): ChatModel {
@@ -106,6 +109,7 @@ async function registerProvider(
 	entry: ProviderEntry,
 	notify: Notify,
 	last: Map<string, LastDiscovery>,
+	registered: Map<string, { entry: ProviderEntry; models: ChatModel[] }>,
 	force = false,
 ): Promise<boolean> {
 	let lastModels: ChatModel[] = [];
@@ -114,7 +118,7 @@ async function registerProvider(
 		const { models: found, rejected } = await fetchModels(entry, signal);
 		const models = found.map((model) => toModelConfig(entry, model));
 		lastModels = models;
-		last.set(entry.id, { url: modelsUrlFor(entry), models, skipped: rejected, fetchedAtMs: Date.now() });
+		last.set(entry.id, { url: modelsUrlFor(entry), models, skipped: rejected, fetchedAtMs: Date.now(), entry });
 		const unreported = found.filter((model) => !model.maxTokensReported);
 		if (unreported.length > 0) {
 			notify(
@@ -156,6 +160,12 @@ async function registerProvider(
 		}
 	}
 
+	// Registering a provider again supersedes it: Pi aborts the provider's in-flight refresh,
+	// which at startup is the catalog refresh running beside this one. An unchanged entry that
+	// holds the list Pi already has is a no-op, so skip it and keep that refresh alive.
+	const prior = registered.get(entry.id);
+	if (!force && prior && prior.models === models && isDeepStrictEqual(prior.entry, entry)) return true;
+
 	pi.registerProvider(entry.id, {
 		baseUrl: entry.baseUrl,
 		...(entry.api ? { api: entry.api as ProviderModelConfig["api"] } : {}),
@@ -168,6 +178,10 @@ async function registerProvider(
 			try {
 				return await discover(context.signal);
 			} catch (err) {
+				// Pi cancels an in-flight refresh by aborting this signal when a newer refresh or a
+				// re-registration supersedes it. Nothing failed and the cancelled run's result would
+				// be dropped anyway, so hand back the registered list without reporting an error.
+				if (context.signal?.aborted && lastModels.length > 0) return lastModels;
 				if (lastModels.length === 0) throw err;
 				notify(
 					`${LOG_PREFIX} ${entry.id}: refresh failed, keeping the last list: ` +
@@ -178,6 +192,7 @@ async function registerProvider(
 			}
 		},
 	});
+	registered.set(entry.id, { entry, models });
 
 	if (!reused) notify(`${LOG_PREFIX} ${entry.id}: ${models.length} model(s) from ${modelsUrlFor(entry)}`, "info");
 	return true;
@@ -187,15 +202,19 @@ export default async function (pi: ExtensionAPI) {
 	/** What each discovery provider reported last time it was fetched, for `/model-context-list`. */
 	const lastDiscovered = new Map<string, LastDiscovery>();
 
+	/** What each provider currently has registered with Pi, to recognize a no-op re-registration. */
+	const registered = new Map<string, { entry: ProviderEntry; models: ChatModel[] }>();
+
 	/** Register or unregister one provider according to its current flag. */
 	const applyProvider = async (entry: ProviderEntry, notify: Notify, force = false): Promise<void> => {
 		if (entry.discoverModels === true) {
-			if (canDiscover(entry)) await registerProvider(pi, entry, notify, lastDiscovered, force);
+			if (canDiscover(entry)) await registerProvider(pi, entry, notify, lastDiscovered, registered, force);
 			else notify(`${LOG_PREFIX} ${entry.id}: discovery is on but it has no baseUrl or modelsUrl`, "warning");
 		} else if (entry.discoverModels === false) {
 			// Discovery turned off on purpose: hand it back to plain models.json.
 			pi.unregisterProvider(entry.id);
 			lastDiscovered.delete(entry.id);
+			registered.delete(entry.id);
 		}
 	};
 
