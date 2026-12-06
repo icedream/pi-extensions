@@ -10,7 +10,8 @@
   "packageRules": [
     {
       "matchUpdateTypes": ["lockFileMaintenance"],
-      "groupName": "lock file maintenance"
+      "groupName": "lock file maintenance",
+      "description": "Group lock file maintenance into one PR."
     },
     {
       "matchPackageNames": ["typescript"],
