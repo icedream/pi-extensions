@@ -10,8 +10,7 @@
   "packageRules": [
     {
       "matchUpdateTypes": ["lockFileMaintenance"],
-      "groupName": "lock file maintenance",
-      "description": "Advisories here land on lockfile-only dependencies, which vulnerabilityAlerts cannot target directly; a lockfile refresh is what moves them. Grouped so one PR covers every package file."
+      "groupName": "lock file maintenance"
     },
     {
       "matchPackageNames": ["typescript"],
