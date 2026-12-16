@@ -47,6 +47,25 @@ for a model there is dropped. Per-model corrections go in that provider's `model
 | `pricing.prompt`, `pricing.completion`, `pricing.input_cache_read`, `pricing.input_cache_write` | `cost`, converted from USD per token to USD per million tokens | no cost, so the model stays free |
 | `opper.reasoning.supported`, `params.reasoning.supported` | `thinkingLevelMap`: only the levels named get offered, and a named `none` becomes Pi's `off` | previous guess, which maps `xhigh` and `max` |
 | `opper.capabilities` or `capabilities` containing `reasoning` | `reasoning` | `true` |
+| `params.lora.supported` | one model per adapter selection | no adapter models |
+
+## Adapter selections
+
+A backend that loads LoRA adapters can publish them under `params.lora`: `supported` names the tags
+it loaded, `variants` the selections worth offering (`cyber`, `pi,cyber`, `all`, `none`), `default`
+the selection a request that names none runs under. Each variant registers as its own model, named
+after the selection:
+
+```
+strata    qwen4-35b-a3b              (what the backend runs by default)
+strata    qwen4-35b-a3b@cyber
+strata    qwen4-35b-a3b@pi+cyber
+```
+
+Picking one runs that session under the selection. The variant's id is a Pi-facing name, so its
+`samplingParams` carries the backend's own model id and the selection (`{"model": "qwen4-35b-a3b",
+"lora": "pi,cyber"}`), which Pi merges into the request body. An endpoint that publishes
+`supported` but no `variants` gets each tag on its own plus `none`.
 
 ## Narrowing a large list
 
