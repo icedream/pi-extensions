@@ -93,6 +93,25 @@ export interface DiscoveredModel {
 	cost?: ModelCost;
 	/** Thinking levels the endpoint names; absent means it named none. */
 	thinkingLevels?: string[];
+	/** Adapter selections the endpoint publishes; absent means it loaded none. */
+	lora?: LoraSelections;
+}
+
+/**
+ * What a backend publishes about the adapters it loaded: the tags, the selections worth offering
+ * (`cyber`, `pi,cyber`, `all`, `none`), and the selection a request that names none runs under.
+ */
+export interface LoraSelections {
+	tags: string[];
+	variants: string[];
+	default?: string;
+}
+
+/** One model entry per adapter selection, so a session picks its adapters with `/model`. */
+export interface ModelVariant {
+	id: string;
+	name: string;
+	selection: string;
 }
 
 /** USD per million tokens, the shape Pi's model config takes. */
@@ -319,6 +338,45 @@ function matchesRequire(entry: EndpointModel, predicate: RequirePredicate): bool
 }
 
 /** Parse a GET /models payload into models to register, plus what was skipped and why. */
+/**
+ * Adapter selections a model publishes under `params.lora`: `supported` names the tags the engine
+ * loaded, `variants` the selections worth offering, `default` the one unnamed requests get. An
+ * endpoint that publishes tags but no variants gets each tag on its own plus `none`, which is the
+ * listing that stays useful without the backend curating it.
+ */
+export function reportedLora(model: EndpointModel): LoraSelections | undefined {
+	const block = model.params?.lora as { supported?: unknown; variants?: unknown; default?: unknown } | null | undefined;
+	if (block === null || typeof block !== "object") return undefined;
+	const pick = (value: unknown): string[] =>
+		Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v.trim() !== "").map((v) => v.trim()) : [];
+	const tags = pick(block.supported);
+	if (tags.length === 0) return undefined;
+	const named = pick(block.variants);
+	const def = typeof block.default === "string" && block.default.trim() !== "" ? block.default.trim() : undefined;
+	return { tags, variants: named.length > 0 ? named : [...tags, "none"], ...(def ? { default: def } : {}) };
+}
+
+/** The model id carries the selection (`qwen4-35b-a3b@pi+cyber`), since a Pi model is chosen by id. */
+export function variantId(id: string, selection: string): string {
+	return `${id}@${selection.replace(/,/g, "+")}`;
+}
+
+/** A variant's display name spells the selection out: `(pi + cyber)`, `(no LoRA)`, `(all LoRAs)`. */
+export function variantName(name: string, selection: string): string {
+	if (selection === "none") return `${name} (no LoRA)`;
+	if (selection === "all") return `${name} (all LoRAs)`;
+	return `${name} (${selection.split(",").map((t) => t.trim()).join(" + ")})`;
+}
+
+export function loraVariants(model: { id: string; name: string; lora?: LoraSelections }): ModelVariant[] {
+	if (!model.lora) return [];
+	return model.lora.variants.map((selection) => ({
+		id: variantId(model.id, selection),
+		name: variantName(model.name, selection),
+		selection,
+	}));
+}
+
 export function parseModelsPayload(payload: unknown, discover?: DiscoverOptions): { models: DiscoveredModel[]; rejected: RejectedModel[] } {
 	const entries = Array.isArray(payload)
 		? (payload as EndpointModel[])
@@ -373,6 +431,7 @@ export function parseModelsPayload(payload: unknown, discover?: DiscoverOptions)
 		const reported = reportedMaxTokens(entry);
 		const cost = discover?.pricing === false ? undefined : reportedCost(entry);
 		const thinking = reportedReasoning(entry);
+		const lora = reportedLora(entry);
 		models.push({
 			id,
 			name: typeof entry.name === "string" && entry.name ? entry.name : id,
@@ -384,6 +443,7 @@ export function parseModelsPayload(payload: unknown, discover?: DiscoverOptions)
 			maxTokensReported: reported !== undefined,
 			...(cost ? { cost } : {}),
 			...(thinking.levels ? { thinkingLevels: thinking.levels } : {}),
+			...(lora ? { lora } : {}),
 		});
 	}
 

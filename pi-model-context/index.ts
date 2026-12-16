@@ -52,11 +52,13 @@ import {
 	discoveryFlag,
 	fetchModels,
 	LOG_PREFIX,
+	loraVariants,
 	modelsUrlFor,
 	readModelsJsonProviders,
 	setDiscoveryFlagInFile,
 	thinkingLevelMap,
 	type DiscoveredModel,
+	type ModelVariant,
 	type ProviderEntry,
 	type RejectedModel,
 } from "./discovery.ts";
@@ -103,6 +105,21 @@ function toModelConfig(entry: ProviderEntry, model: DiscoveredModel): ChatModel 
 	};
 }
 
+/**
+ * A variant of a discovered model: same metadata, its own id and name, and the request fields that
+ * make it run under one adapter selection. `model` in `samplingParams` overrides the id Pi would
+ * send, because the variant id is a Pi-facing name the router does not know; Pi merges
+ * `samplingParams` into the request body after building it, so the backend's own id wins there.
+ */
+function toVariantConfig(entry: ProviderEntry, model: DiscoveredModel, variant: ModelVariant): ChatModel {
+	return {
+		...toModelConfig(entry, model),
+		id: variant.id,
+		name: variant.name,
+		samplingParams: { model: model.id, lora: variant.selection },
+	};
+}
+
 /** Register one provider from a live fetch, and keep the result for offline refreshes. */
 async function registerProvider(
 	pi: ExtensionAPI,
@@ -116,7 +133,10 @@ async function registerProvider(
 
 	const discover = async (signal?: AbortSignal): Promise<ChatModel[]> => {
 		const { models: found, rejected } = await fetchModels(entry, signal);
-		const models = found.map((model) => toModelConfig(entry, model));
+		const models = found.flatMap((model) => [
+			toModelConfig(entry, model),
+			...loraVariants(model).map((variant) => toVariantConfig(entry, model, variant)),
+		]);
 		lastModels = models;
 		last.set(entry.id, { url: modelsUrlFor(entry), models, skipped: rejected, fetchedAtMs: Date.now(), entry });
 		const unreported = found.filter((model) => !model.maxTokensReported);

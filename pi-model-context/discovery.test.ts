@@ -13,8 +13,12 @@ import {
 	groupRejections,
 	hasNoTextOutput,
 	isDecisionModel,
+	loraVariants,
 	modelsUrlFor,
 	parseRequire,
+	reportedLora,
+	variantId,
+	variantName,
 	parseModelsPayload,
 	readModelsJsonProviders,
 	reportedContextWindow,
@@ -613,4 +617,73 @@ test("an endpoint whose whole list is unusable fails with counts, not one clause
 	} finally {
 		globalThis.fetch = original;
 	}
+});
+
+test("an endpoint that publishes adapter tags and selections is read as they are", () => {
+	const lora = reportedLora({
+		id: "qwen4-35b-a3b",
+		params: {
+			lora: {
+				supported: ["pi", "p3", "cyber"],
+				variants: ["none", "pi", "cyber", "pi,cyber", "all"],
+				default: "pi,p3",
+			},
+		},
+	});
+	assert.deepEqual(lora, {
+		tags: ["pi", "p3", "cyber"],
+		variants: ["none", "pi", "cyber", "pi,cyber", "all"],
+		default: "pi,p3",
+	});
+});
+
+test("tags without a curated variant list offer each tag on its own plus none", () => {
+	assert.deepEqual(reportedLora({ id: "m", params: { lora: { supported: ["pi", "cyber"] } } }), {
+		tags: ["pi", "cyber"],
+		variants: ["pi", "cyber", "none"],
+	});
+});
+
+test("a block without tags is no adapter listing, whatever else it carries", () => {
+	assert.equal(reportedLora({ id: "m", params: { lora: { variants: ["cyber"] } } }), undefined);
+	assert.equal(reportedLora({ id: "m", params: { reasoning: { supported: ["high"] } } }), undefined);
+	assert.equal(reportedLora({ id: "m" }), undefined);
+});
+
+test("a variant is named after its selection, and its id keeps the selection", () => {
+	assert.equal(variantId("qwen4-35b-a3b", "pi,cyber"), "qwen4-35b-a3b@pi+cyber");
+	assert.equal(variantName("Qwen 4", "pi,cyber"), "Qwen 4 (pi + cyber)");
+	assert.equal(variantName("Qwen 4", "none"), "Qwen 4 (no LoRA)");
+	assert.equal(variantName("Qwen 4", "all"), "Qwen 4 (all LoRAs)");
+});
+
+test("a model without adapters produces no variants, a model with them produces one per selection", () => {
+	assert.deepEqual(loraVariants({ id: "m", name: "M" }), []);
+	const variants = loraVariants({
+		id: "m",
+		name: "M",
+		lora: { tags: ["pi", "cyber"], variants: ["cyber", "pi,cyber"] },
+	});
+	assert.deepEqual(
+		variants.map((v) => [v.id, v.name, v.selection]),
+		[
+			["m@cyber", "M (cyber)", "cyber"],
+			["m@pi+cyber", "M (pi + cyber)", "pi,cyber"],
+		],
+	);
+});
+
+test("parseModelsPayload carries the adapter listing through", () => {
+	const { models } = parseModelsPayload({
+		data: [
+			{
+				id: "qwen4-35b-a3b",
+				meta: { n_ctx: 524288 },
+				params: { lora: { supported: ["pi", "cyber"], default: "pi" } },
+			},
+			{ id: "plain", meta: { n_ctx: 8192 } },
+		],
+	});
+	assert.deepEqual(models[0].lora, { tags: ["pi", "cyber"], variants: ["pi", "cyber", "none"], default: "pi" });
+	assert.equal(models[1].lora, undefined);
 });
