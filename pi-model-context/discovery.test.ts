@@ -673,6 +673,27 @@ test("a model without adapters produces no variants, a model with them produces 
 	);
 });
 
+test("a variant that repeats the default selection is left out, the plain entry runs it", () => {
+	const variants = loraVariants({
+		id: "m",
+		name: "M",
+		lora: { tags: ["pi", "cyber"], variants: ["none", "pi", "cyber"], default: "none" },
+	});
+	assert.deepEqual(
+		variants.map((v) => v.selection),
+		["pi", "cyber"],
+	);
+	const keeps = loraVariants({
+		id: "m",
+		name: "M",
+		lora: { tags: ["pi"], variants: ["none", "pi"], default: "pi" },
+	});
+	assert.deepEqual(
+		keeps.map((v) => v.selection),
+		["none"],
+	);
+});
+
 test("parseModelsPayload carries the adapter listing through", () => {
 	const { models } = parseModelsPayload({
 		data: [

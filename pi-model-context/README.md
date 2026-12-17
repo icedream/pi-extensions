@@ -65,7 +65,8 @@ strata    qwen4-35b-a3b@pi+cyber
 Picking one runs that session under the selection. The variant's id is a Pi-facing name, so its
 `samplingParams` carries the backend's own model id and the selection (`{"model": "qwen4-35b-a3b",
 "lora": "pi,cyber"}`), which Pi merges into the request body. An endpoint that publishes
-`supported` but no `variants` gets each tag on its own plus `none`.
+`supported` but no `variants` gets each tag on its own plus `none`. A variant that repeats the
+backend's default is not offered separately: the plain entry already runs that selection.
 
 ## Narrowing a large list
 

@@ -369,12 +369,17 @@ export function variantName(name: string, selection: string): string {
 }
 
 export function loraVariants(model: { id: string; name: string; lora?: LoraSelections }): ModelVariant[] {
-	if (!model.lora) return [];
-	return model.lora.variants.map((selection) => ({
-		id: variantId(model.id, selection),
-		name: variantName(model.name, selection),
-		selection,
-	}));
+	const lora = model.lora;
+	if (!lora) return [];
+	// The plain entry already runs the default selection, so a variant that names it again would be
+	// the same model under a second name. Everything else stays as the backend listed it.
+	return lora.variants
+		.filter((selection) => selection !== lora.default)
+		.map((selection) => ({
+			id: variantId(model.id, selection),
+			name: variantName(model.name, selection),
+			selection,
+		}));
 }
 
 export function parseModelsPayload(payload: unknown, discover?: DiscoverOptions): { models: DiscoveredModel[]; rejected: RejectedModel[] } {
