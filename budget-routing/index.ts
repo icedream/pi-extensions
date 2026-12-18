@@ -228,11 +228,15 @@ export default function (pi: ExtensionAPI) {
 			notifyOnce(ctx, `unregistered:${p}`, `${p} is configured but this machine has no models or credentials for it, so it is not tracked here`, "info");
 		}
 		const seen = new Set<string>();
-		for (const s of snap?.statuses ?? []) {
-			const key = `${STATUS_PREFIX}/${s.provider}`;
-			const label = statusLabel(s);
-			ctx.ui.setStatus(key, ctx.ui.theme.fg(label.color, label.text));
-			seen.add(key);
+		if (snap) {
+			const drawn = new Map(snap.cfg.providers.map((p) => [p.provider, p.footer]));
+			for (const s of snap.statuses) {
+				if ((drawn.get(s.provider) ?? snap.cfg.footer) === false) continue;
+				const key = `${STATUS_PREFIX}/${s.provider}`;
+				const label = statusLabel(s);
+				ctx.ui.setStatus(key, ctx.ui.theme.fg(label.color, label.text));
+				seen.add(key);
+			}
 		}
 		for (const stale of activeStatusKeys) if (!seen.has(stale)) ctx.ui.setStatus(stale, undefined);
 		activeStatusKeys.clear();

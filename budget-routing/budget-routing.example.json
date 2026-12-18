@@ -12,6 +12,7 @@
     "divert": 1.0
   },
   "enforce": "reject",
+  "footer": true,
   "advisory": {
     "models": [
       "<local-provider>/<local-model-id>",
@@ -24,6 +25,7 @@
     {
       "provider": "github-copilot",
       "monthlyCapUsd": 150,
+      "footer": true,
       "seat": { "refreshMinutes": 15, "credential": "auto" }
     },
     {

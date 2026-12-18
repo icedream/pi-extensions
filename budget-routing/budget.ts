@@ -110,6 +110,8 @@ export interface ProviderBudget {
 	usdPerEur?: number;
 	/** A request counter instead of a money figure, for a provider with no readable bill. */
 	usage?: UsageConfig;
+	/** Draws this provider's footer indicator, overriding the top-level `footer` for it alone. */
+	footer?: boolean;
 }
 
 export interface AdvisoryConfig {
@@ -132,6 +134,8 @@ export interface BudgetConfig {
 	enforce: EnforceMode;
 	advisory: AdvisoryConfig;
 	providers: ProviderBudget[];
+	/** Draw the per-provider indicators in the footer. The budget tool and /budget are unaffected. */
+	footer: boolean;
 }
 
 export const DEFAULT_THRESHOLDS: Thresholds = { nudge: 0.7, warn: 0.8, prepare: 0.95, divert: 1 };
@@ -150,6 +154,15 @@ function str(v: unknown, name: string): string {
 function optNum(v: unknown, name: string): number | undefined {
 	if (v === undefined) return undefined;
 	return num(v, name);
+}
+
+function bool(v: unknown, name: string): boolean {
+	if (typeof v !== "boolean") throw new Error(`budget config: ${name} must be a boolean`);
+	return v;
+}
+
+function optBool(v: unknown, name: string, def: boolean): boolean {
+	return v === undefined ? def : bool(v, name);
 }
 
 function num(v: unknown, name: string): number {
@@ -285,6 +298,7 @@ function parseProvider(raw: unknown, shared: Thresholds): ProviderBudget {
 		hetzner: parseHetznerConfig(r.hetzner, `${name}.hetzner`),
 		...(usdPerEur === undefined ? {} : { usdPerEur }),
 		usage: parseUsage(r.usage, `${name}.usage`),
+		footer: r.footer === undefined ? undefined : bool(r.footer, `${name}.footer`),
 	};
 }
 
@@ -328,7 +342,7 @@ export function parseConfig(raw: unknown): BudgetConfig {
 		seen.add(p.provider);
 	}
 
-	return { localModel, localSubagents: ls as string[], thresholds, enforce: oneOf(r.enforce, ENFORCE_MODES, "enforce", "reject"), advisory, providers: parsed };
+	return { localModel, localSubagents: ls as string[], thresholds, enforce: oneOf(r.enforce, ENFORCE_MODES, "enforce", "reject"), advisory, providers: parsed, footer: optBool(r.footer, "footer", true) };
 }
 
 function parseAdvisory(raw: unknown): AdvisoryConfig {

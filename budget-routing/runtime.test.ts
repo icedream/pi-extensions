@@ -110,7 +110,7 @@ const SETTINGS = { subagents: { agentOverrides: { worker: { model: "github-copil
  * A throwaway agent directory: config, settings.json with agent overrides, and session logs with known
  * costs, so tiers and table numbers are exact instead of whatever this machine happens to have logged.
  */
-async function loadWith(capCopilot: number | undefined, capMistral = 20, advisoryModels?: string[]) {
+async function loadWith(capCopilot: number | undefined, capMistral = 20, advisoryModels?: string[], extra?: Record<string, unknown>, providerExtras?: Record<string, Record<string, unknown>>) {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "budget-routing-runtime-"));
 	const now = Date.now();
 	await fs.mkdir(path.join(dir, "sessions", "proj"), { recursive: true });
@@ -131,6 +131,7 @@ async function loadWith(capCopilot: number | undefined, capMistral = 20, advisor
 		thresholds: { nudge: 0.7, warn: 0.8, prepare: 0.95, divert: 1 },
 		enforce: "reject",
 		...(advisoryModels === undefined ? {} : { advisory: { models: advisoryModels, maxModels: 10 } }),
+		...(extra ?? {}),
 		providers: [
 			{ provider: "github-copilot", ...(capCopilot === undefined ? {} : { monthlyCapUsd: capCopilot }) },
 			{ provider: "mistral", monthlyCapUsd: capMistral },
@@ -140,7 +141,7 @@ async function loadWith(capCopilot: number | undefined, capMistral = 20, advisor
 			{ provider: "gemini" },
 			// Credentials configured, model catalog not loaded yet: this machine, so it stays tracked.
 			{ provider: "litellm", monthlyCapUsd: 5 },
-		],
+		].map((p) => ({ ...p, ...(providerExtras?.[p.provider] ?? {}) })),
 	};
 	await fs.writeFile(path.join(dir, "budget-routing.json"), JSON.stringify(config));
 	await fs.writeFile(path.join(dir, "settings.json"), JSON.stringify(SETTINGS));
@@ -167,6 +168,29 @@ test("registers the budget tool, both commands, and one footer key per provider"
 		"budget-routing/mistral",
 	]);
 	assert.equal(trace.statuses.get("budget-routing/github-copilot"), "copilot ~10%");
+});
+
+test("footer:false sets no per-provider indicator", async () => {
+	const { pi } = await loadWith(50, 20, undefined, { footer: false });
+	const trace = newTrace();
+	await pi.handlers.get("before_agent_start")?.[0]({ systemPromptOptions: {} }, fakeCtx(trace));
+	assert.equal(trace.statuses.size, 0, `footer indicators drawn: ${[...trace.statuses.keys()]}`);
+});
+
+test("a provider footer overrides the top-level footer in both directions", async () => {
+	const off = await loadWith(50, 20, undefined, undefined, { mistral: { footer: false } });
+	const offTrace = newTrace();
+	await off.pi.handlers.get("before_agent_start")?.[0]({ systemPromptOptions: {} }, fakeCtx(offTrace));
+	assert.deepEqual([...offTrace.statuses.keys()].sort(), [
+		"budget-routing/anthropic",
+		"budget-routing/github-copilot",
+		"budget-routing/litellm",
+	]);
+
+	const on = await loadWith(50, 20, undefined, { footer: false }, { mistral: { footer: true } });
+	const onTrace = newTrace();
+	await on.pi.handlers.get("before_agent_start")?.[0]({ systemPromptOptions: {} }, fakeCtx(onTrace));
+	assert.deepEqual([...onTrace.statuses.keys()], ["budget-routing/mistral"]);
 });
 
 test("the prompt section names every provider and carries no live numbers", async () => {

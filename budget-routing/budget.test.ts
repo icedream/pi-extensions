@@ -443,6 +443,28 @@ test("parseConfig applies default thresholds and reads a v1 file as one provider
 	assert.equal(c.providers.length, 1);
 	assert.equal(c.providers[0].monthlyCapUsd, 150);
 	assert.equal(c.enforce, "reject");
+	assert.equal(c.footer, true);
+});
+
+test("parseConfig accepts footer false and rejects a non-boolean", () => {
+	assert.equal(parseConfig({ ...validRaw, footer: false }).footer, false);
+	assert.throws(() => parseConfig({ ...validRaw, footer: "off" }), /footer must be a boolean/);
+});
+
+const arrayRaw = {
+	localModel: validRaw.localModel,
+	localSubagents: validRaw.localSubagents,
+	providers: [{ provider: "github-copilot", monthlyCapUsd: 150 }],
+};
+
+test("a provider entry may override the footer default, and the top level alone stays untouched", () => {
+	assert.equal(parseConfig({ ...arrayRaw, providers: [{ provider: "github-copilot", monthlyCapUsd: 150, footer: false }] }).providers[0].footer, false);
+	assert.equal(parseConfig({ ...arrayRaw, footer: false }).providers[0].footer, undefined);
+	assert.equal(parseConfig({ ...arrayRaw, footer: false }).footer, false);
+	assert.throws(
+		() => parseConfig({ ...arrayRaw, providers: [{ provider: "github-copilot", footer: "off" }] }),
+		/github-copilot\.footer must be a boolean/,
+	);
 });
 
 test("parseConfig rejects bad values with a clear message", () => {

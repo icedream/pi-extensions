@@ -17,7 +17,8 @@ menu so it can move work to a cheaper route before it has to fall back to a loca
 | divert | 100% | Depends on `enforce`: `reject` (default) refuses launches that would spend it, with the open routes listed so the task gets re-queued elsewhere; `rewrite` points `localSubagents` at the local model and refuses the rest; `off` does nothing. Offers to switch the main session to the local model (confirmation required) |
 
 Each provider also carries a compact footer indicator next to the session cost, one per provider
-this machine tracks: `copilot 92%  anthropic $5.46  opper 12% $8.77 left`, coloured by tier. A leading `~` means
+this machine tracks: `copilot 92%  anthropic $5.46  opper 12% $8.77 left`, coloured by tier.
+Set `"footer": false` to draw none of them; the `budget` tool, `/budget` and the prompt section are unaffected. A leading `~` means
 the figure is estimated from Pi's own logs rather than the provider's own figure; `!` and `over` mark
 the prepare and divert tiers. A provider with no cap shows its spend instead of a percentage, and a
 prepaid account shows what is left in it. `? balance unknown` means the wallet fetch is failing or its
@@ -46,6 +47,7 @@ Top level:
 | `localModel` | `provider` and `modelId` for the main-session switch, plus `subagentRef`, the id the subagent tool accepts |
 | `localSubagents` | Agent names that may run locally. Used by `enforce: "rewrite"` |
 | `enforce` | `reject` (default), `rewrite`, or `off`. What a divert does to a launch |
+| `footer` | `true` (default) draws one indicator per tracked provider in the footer; `false` draws none. A provider entry may override it for that provider alone |
 | `advisory.models` | Optional route menu. Model references the cost table should list. Absent means the models Pi's `subagents.agentOverrides` already points at, plus the local model and the session model |
 | `advisory.maxModels` | Cap on that menu. Default 8 |
 
@@ -63,6 +65,7 @@ Per provider entry:
 | `hetzner` | Hetzner Inference API. Opt-in block `{ refreshMinutes, projectTokenEnv }` or `{ refreshMinutes, projectToken }` that reads the inference token's month usage and cap from the Cloud API. See [Hetzner figure](#hetzner-figure) |
 | `usdPerEur` | USD per EUR, for a provider billed in EUR. The one conversion rate: the `hetzner` figure uses it, and so should the prices you enter in `models.json` |
 | `usage` | A request counter for a provider with no readable bill, e.g. a GCP project whose billing account is not visible here. Displayed only, never capped. See [Request counters](#request-counters) |
+| `footer` | Optional per-provider override of the top-level `footer`: `false` hides just this chip, `true` draws just this chip when the top level is `false` |
 
 A v1 file with a top-level `provider`, `monthlyCapUsd`, `observed` and `seat` still works: it reads as a
 one-entry `providers` list. A file that carries both forms is rejected rather than picking one.
