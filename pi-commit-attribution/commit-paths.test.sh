@@ -200,6 +200,50 @@ $CLOUD_LINE"
 m=$(msg_of "$WORK/duplicate")
 [ "$(count_of "$m" "Assisted-by:")" = "1" ] && ok "an identical line is not written twice" || no "an identical line is not written twice" "$m"
 
+# A bare "---" line is git's patch divider by default. Dependabot fences its updated-dependencies block
+# with one, so without --no-divider the trailer lands above that block instead of below Signed-off-by.
+dep_message() { # dep_message <file>
+	cat >"$1" <<'MSG'
+Bump github.com/quic-go/quic-go
+
+Updates `github.com/quic-go/quic-go` from 0.59.0 to 0.59.1
+- [Release notes](https://github.com/quic-go/quic-go/releases)
+
+---
+updated-dependencies:
+- dependency-name: github.com/quic-go/quic-go
+  dependency-version: 0.59.1
+  dependency-type: indirect
+...
+
+Signed-off-by: dependabot[bot] <support@github.com>
+MSG
+}
+
+new_repo "$WORK/divider"
+dep_message "$WORK/divider.msg"
+(
+	cd "$WORK/divider"
+	echo a >f.txt
+	git add f.txt
+	git commit -q -F "$WORK/divider.msg"
+)
+m=$(msg_of "$WORK/divider")
+has "$m" "$CLOUD_LINE" && ok "a message with a '---' block gains the trailer" || no "a message with a '---' block gains the trailer" "$m"
+printf '%s\n' "$m" | grep -q "^updated-dependencies:\$" && ok "the '---' block is not mistaken for a patch" || no "the '---' block is not mistaken for a patch" "$m"
+printf '%s\n' "$m" | awk '/^Signed-off-by:/{s=NR} /^Assisted-by:/{a=NR} END{exit !(s && a && a > s)}' && ok "the trailer sits below the Signed-off-by line" || no "the trailer sits below the Signed-off-by line" "$m"
+
+new_repo "$WORK/divider_existing"
+{ cat "$WORK/divider.msg"; printf '%s\n' "$CLOUD_LINE"; } >"$WORK/divider-credited.msg"
+(
+	cd "$WORK/divider_existing"
+	echo a >f.txt
+	git add f.txt
+	git commit -q -F "$WORK/divider-credited.msg"
+)
+m=$(msg_of "$WORK/divider_existing")
+[ "$(count_of "$m" "Assisted-by:")" = "1" ] && ok "a trailer below the '---' block still counts as existing" || no "a trailer below the '---' block still counts as existing" "$m"
+
 new_repo "$WORK/amend"
 (
 	cd "$WORK/amend"

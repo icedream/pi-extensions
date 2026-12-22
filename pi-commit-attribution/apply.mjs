@@ -103,7 +103,10 @@ function attribute() {
 	const fresh = wanted.filter((line) => !existing.some((seen) => seen.trim().toLowerCase() === line.trim().toLowerCase()));
 	if (fresh.length === 0) return;
 
-	const args = ["interpret-trailers", "--in-place", "--where=end", "--if-exists=addIfDifferent", "--if-missing=add"];
+	// `--no-divider` because a bare `---` line would otherwise read as the start of a patch and cut the
+	// message there, which is what Dependabot's `updated-dependencies:` block is fenced with: without it the
+	// trailer lands above that block instead of below the `Signed-off-by:` it belongs beside.
+	const args = ["interpret-trailers", "--no-divider", "--in-place", "--where=end", "--if-exists=addIfDifferent", "--if-missing=add"];
 	for (const trailer of fresh) args.push("--trailer", trailer);
 	args.push(file);
 
@@ -151,7 +154,7 @@ function ledgerLines() {
 
 /** @param {string} file @returns {string[]} */
 function parseTrailers(file) {
-	const run = spawnSync("git", ["interpret-trailers", "--parse", "--only-trailers", "--only-input", "--unfold", file], { encoding: "utf8", env: process.env });
+	const run = spawnSync("git", ["interpret-trailers", "--no-divider", "--parse", "--only-trailers", "--only-input", "--unfold", file], { encoding: "utf8", env: process.env });
 	if (run.status !== 0) return [];
 	return run.stdout.split("\n").filter((line) => line.trim().length > 0);
 }
