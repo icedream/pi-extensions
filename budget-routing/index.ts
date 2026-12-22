@@ -23,7 +23,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
 	applyDivert,
 	advisorySection,
+	advisoryStates,
+	advisoryUpdate,
 	attributeRefusal,
+	parseAdvisoryStates,
+	unwrapBudgetSection,
 	balanceLiveFigure,
 	billsExternally,
 	billingFor,
@@ -77,7 +81,33 @@ const CONFIG_PATH = process.env.PI_BUDGET_ROUTING_CONFIG ?? join(AGENT_DIR, "bud
 const CACHE_MS = 120_000;
 const STATUS_PREFIX = "budget-routing";
 const SECTION_TAG = "budget";
+const UPDATE_MESSAGE_TYPE = "budget-update";
 const TOOL_NAME = "budget";
+
+/** Seeds the pinned `<budget>` section and last-known prompt states from the active session branch. */
+function seedPromptState(entries: readonly unknown[] | undefined): { section: string; states: Map<string, string> } | undefined {
+	if (!Array.isArray(entries)) return undefined;
+	let states: Map<string, string> | undefined;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i] as {
+			type?: string;
+			customType?: string;
+			details?: { states?: Record<string, string> };
+			message?: { role?: string; sections?: Record<string, string> };
+		};
+		if (entry?.type === "compaction") return undefined;
+		if (states === undefined && entry?.type === "custom_message" && entry.customType === UPDATE_MESSAGE_TYPE && entry.details?.states) {
+			states = new Map(Object.entries(entry.details.states));
+			continue;
+		}
+		const section = entry?.type === "message" && entry.message?.role === "system" ? entry.message.sections?.[SECTION_TAG] : undefined;
+		if (typeof section === "string" && section.length > 0) {
+			const unwrapped = unwrapBudgetSection(section);
+			return { section: unwrapped, states: states ?? parseAdvisoryStates(unwrapped) };
+		}
+	}
+	return undefined;
+}
 
 interface Snapshot {
 	cfg: BudgetConfig;
@@ -209,6 +239,8 @@ function knownProviders(ctx: ExtensionContext, cfg: BudgetConfig): Set<string> {
 export default function (pi: ExtensionAPI) {
 	const announced = new Set<string>();
 	const compacted = new Map<string, boolean>();
+	let pinnedAdvisory: string | undefined;
+	let promptStates: Map<string, string> | undefined;
 	let seatInFlight: Promise<FigureResult[]> | undefined;
 	let balanceInFlight: Promise<FigureResult[]> | undefined;
 	let hetznerInFlight: Promise<FigureResult[]> | undefined;
@@ -564,9 +596,16 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		announced.clear();
 		compacted.clear();
+		pinnedAdvisory = undefined;
+		promptStates = undefined;
 		void Promise.all([refreshSeats(ctx), refreshBalances(ctx), refreshHetzner(ctx), refreshUsage(ctx)])
 			.then(() => refreshStatus(ctx))
 			.catch(() => undefined);
+	});
+
+	pi.on("session_compact", async () => {
+		pinnedAdvisory = undefined;
+		promptStates = undefined;
 	});
 
 	// /budget shows every tracked provider and its priced routes. /budget <provider> shows that provider's
@@ -687,9 +726,9 @@ export default function (pi: ExtensionAPI) {
 
 	// Nudge the model with the quantized state, and offer the main-session switch at divert.
 	pi.on("before_agent_start", async (event, ctx) => {
-		// The session model can be the Hetzner one itself, and a long run must not turn its cap unknown
-		// mid-run, so an aging figure is renewed here instead of waiting for the next settle.
-		await refreshHetzner(ctx).catch(() => undefined);
+		// Renew stale external figures (seats, wallets, Hetzner tokens) before snapshotting so a session
+		// waking from idle does not transiently report "cap unreadable" before refreshing.
+		await Promise.all([refreshSeats(ctx), refreshBalances(ctx), refreshHetzner(ctx)]).catch(() => undefined);
 		const snap = await safeSnapshot(ctx);
 		updateStatus(ctx, snap);
 		if (!snap) return;
@@ -698,7 +737,7 @@ export default function (pi: ExtensionAPI) {
 		for (const s of snap.statuses) {
 			if (s.observationIgnored) {
 				const why = s.figureStale
-					? `the wallet figure for ${s.provider} is too old or outside its billing period, so it is metered from Pi's logs alone. Check the balance fetch.`
+					? `the wallet figure for ${s.provider} is too old or outside its period, so it is metered from Pi's logs alone. Check the balance fetch.`
 					: `the figure for ${s.provider} is from another month and was ignored. Fix the seat fetch, or update observed.asOf.`;
 				notifyOnce(ctx, `stale-observation:${s.provider}:${month}`, why);
 			}
@@ -711,9 +750,35 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		const localRef = localRefFor(ctx, snap);
+		let updateMessage: { customType: string; content: string; display: boolean; details: { states: Record<string, string> } } | undefined;
+
+		if (pinnedAdvisory === undefined) {
+			const seeded = seedPromptState(ctx.sessionManager?.getBranch?.());
+			if (seeded) {
+				pinnedAdvisory = seeded.section;
+				promptStates = seeded.states;
+			}
+		}
+
+		if (pinnedAdvisory === undefined) {
+			pinnedAdvisory = advisorySection(snap.statuses, localRef, TOOL_NAME);
+			promptStates = advisoryStates(snap.statuses);
+		} else {
+			const diff = advisoryUpdate(promptStates ?? parseAdvisoryStates(pinnedAdvisory), snap.statuses, TOOL_NAME);
+			promptStates = diff.next;
+			if (diff.message) {
+				updateMessage = {
+					customType: UPDATE_MESSAGE_TYPE,
+					content: diff.message,
+					display: false,
+					details: { states: Object.fromEntries(diff.next) },
+				};
+			}
+		}
+
 		event.systemPromptOptions.sections = {
 			...(event.systemPromptOptions.sections ?? {}),
-			[SECTION_TAG]: advisorySection(snap.statuses, localRef, TOOL_NAME),
+			[SECTION_TAG]: pinnedAdvisory,
 		};
 
 		const mine = snap.statuses.find((s) => s.provider === ctx.model?.provider);
@@ -743,6 +808,7 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 		}
+		return updateMessage ? { message: updateMessage } : undefined;
 	});
 
 	// Compact while the provider the session is spending still works, before its cap blocks calls.

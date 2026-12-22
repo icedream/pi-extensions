@@ -1598,18 +1598,88 @@ export const TIER_LABELS: Record<Tier, string> = {
 	divert: "over cap",
 };
 
+function advisoryPart(s: ProviderStatus): { key: string; state: string; unknown: boolean } {
+	const key = `${shortName(s.provider)} ${s.billing}`;
+	if (s.exhausted) return { key, state: `out of budget (${s.exhausted.reason})`, unknown: false };
+	if (s.capUnknown) return { key, state: "cap unreadable", unknown: true };
+	if (s.capUsd === undefined) return { key, state: "no cap", unknown: false };
+	return { key, state: TIER_LABELS[s.tier], unknown: false };
+}
+
+/** Per-provider state labels written into the prompt advisory, keyed by `"<provider> <billing>"`. */
+export function advisoryStates(statuses: readonly ProviderStatus[]): Map<string, string> {
+	const out = new Map<string, string>();
+	for (const s of statuses) {
+		const { key, state } = advisoryPart(s);
+		out.set(key, state);
+	}
+	return out;
+}
+
+/** Strips outer `<budget>...</budget>` wrapper tag(s) that Pi stores around `sections.budget`. */
+export function unwrapBudgetSection(section: string): string {
+	let cur = section;
+	for (;;) {
+		const match = /^<budget>\r?\n([\s\S]*?)\r?\n<\/budget>$/.exec(cur.trim());
+		if (!match) return cur;
+		cur = match[1];
+	}
+}
+
+/** Recovers per-provider state labels from an existing `<budget>` section on session resume. */
+export function parseAdvisoryStates(section: string): Map<string, string> {
+	const out = new Map<string, string>();
+	const match = /^Budget: (.+?)\. Call /s.exec(unwrapBudgetSection(section));
+	if (!match) return out;
+	for (const part of match[1].split("; ")) {
+		const sep = part.indexOf(", ");
+		if (sep > 0) out.set(part.slice(0, sep), part.slice(sep + 2));
+	}
+	return out;
+}
+
 /**
- * The `<budget>` prompt section. Deliberately free of live numbers: it only changes when a tier
- * changes, so Pi sends a prompt patch instead of rewriting the leading system message every turn,
- * which would cost a full cache miss on providers that bill cached prefixes cheaper.
+ * Compares live statuses against the last state communicated to the model. Once a provider has a
+ * known state, transient `capUnknown` (stale figure or failed refresh) does not churn the prompt;
+ * enforcement and human surfaces still read the live status. Real tier, exhaustion, or cap-status
+ * changes are returned as a short trailing message so the leading system message stays cached.
+ */
+export function advisoryUpdate(
+	previous: ReadonlyMap<string, string>,
+	statuses: readonly ProviderStatus[],
+	toolName: string,
+): { next: Map<string, string>; message?: string } {
+	const next = new Map(previous);
+	const changes: string[] = [];
+	for (const s of statuses) {
+		const { key, state, unknown } = advisoryPart(s);
+		const prev = previous.get(key);
+		if (unknown && prev !== undefined) continue;
+		if (prev === state) continue;
+		next.set(key, state);
+		if (prev === undefined) {
+			if (s.tier !== "ok" || s.exhausted !== undefined) changes.push(`${key} is ${state}`);
+			continue;
+		}
+		changes.push(`${key} changed from ${prev} to ${state}`);
+	}
+	if (changes.length === 0) return { next };
+	return {
+		next,
+		message: `Budget update: ${changes.join("; ")}. Call ${toolName} with action "models" for the current table before routing work to another model.`,
+	};
+}
+
+/**
+ * The `<budget>` prompt section. Deliberately free of live numbers: it is written once per session
+ * (or after compaction) so Pi does not rewrite the leading system message on providers that collapse
+ * system deltas, which would invalidate the full prompt cache.
  */
 export function advisorySection(statuses: readonly ProviderStatus[], localRef: string | undefined, toolName: string): string {
 	if (statuses.length === 0) return "";
 	const parts = statuses.map((s) => {
-		if (s.exhausted) return `${shortName(s.provider)} ${s.billing}, out of budget (${s.exhausted.reason})`;
-		if (s.capUnknown) return `${shortName(s.provider)} ${s.billing}, cap unreadable`;
-		if (s.capUsd === undefined) return `${shortName(s.provider)} ${s.billing}, no cap`;
-		return `${shortName(s.provider)} ${s.billing}, ${TIER_LABELS[s.tier]}`;
+		const { key, state } = advisoryPart(s);
+		return `${key}, ${state}`;
 	});
 	const fallback = localRef === undefined ? "" : ` ${localRef} is the last resort, not the default.`;
 	return (

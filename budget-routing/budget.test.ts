@@ -7,6 +7,8 @@ import path from "node:path";
 import { utimes } from "node:fs/promises";
 import {
 	advisorySection,
+	advisoryStates,
+	advisoryUpdate,
 	applyDivert,
 	attributeRefusal,
 	ATTRIBUTED_REFUSAL_TTL_MS,
@@ -20,6 +22,7 @@ import {
 	figureUsable,
 	billsExternally,
 	hetznerLiveFigure,
+	parseAdvisoryStates,
 	parseHetznerPage,
 	pickHetznerToken,
 	formatCost,
@@ -1576,4 +1579,61 @@ test("billingFor stays metered for hetzner while the zero-priced embedding ids a
 	assert.equal(billingFor(parseConfig({ ...hzBase, providers: [{ provider: "hetzner" }] }).providers[0], models), "metered");
 	// The explicit entry keeps it metered even if every override fails to load.
 	assert.equal(billingFor(parseConfig(hzRaw).providers[0], models.map((m) => ({ ...m, cost: zero }))), "metered");
+});
+
+test("advisoryStates round-trips through advisorySection and parseAdvisoryStates", () => {
+	const base = parseConfig({ ...hzBase, providers: [{ provider: "github-copilot", monthlyCapUsd: 100 }, { provider: "anthropic" }] });
+	const statuses = [
+		providerStatus(base.providers[0], { spend: 105, source: "live", observationIgnored: false }, "credits"),
+		providerStatus(base.providers[1], { spend: 0, source: "meter", observationIgnored: false }, "metered", { atMs: Date.now(), reason: "spend limit reached" }),
+	];
+	const section = advisorySection(statuses, LOCAL_REF, "budget");
+	assert.deepEqual(parseAdvisoryStates(section), advisoryStates(statuses));
+	assert.deepEqual(parseAdvisoryStates(`<budget>\n${section}\n</budget>`), advisoryStates(statuses));
+});
+
+test("advisoryUpdate ignores transient capUnknown once known and reports only real changes", () => {
+	const base = parseConfig({ ...hzBase, providers: [{ provider: "github-copilot", monthlyCapUsd: 100 }, { provider: "mistral", monthlyCapUsd: 50 }] });
+	const initial = [
+		providerStatus(base.providers[0], { spend: 105, source: "live", observationIgnored: false }, "credits"),
+		providerStatus(base.providers[1], { spend: 5, source: "meter", observationIgnored: false }, "metered"),
+	];
+	const states = advisoryStates(initial);
+
+	// Unchanged state produces no message.
+	const same = advisoryUpdate(states, initial, "budget");
+	assert.equal(same.message, undefined);
+
+	// Known over-cap provider turning transiently capUnknown does not emit a prompt update or forget over cap.
+	const stale = [
+		providerStatus(base.providers[0], { spend: 10, source: "meter", observationIgnored: true, capUnknown: true }, "credits"),
+		initial[1],
+	];
+	const suppressed = advisoryUpdate(states, stale, "budget");
+	assert.equal(suppressed.message, undefined);
+	assert.equal(suppressed.next.get("copilot credits"), "over cap");
+
+	// Real tier transition emits one concise update naming the change.
+	const crossed = [
+		initial[0],
+		providerStatus(base.providers[1], { spend: 55, source: "meter", observationIgnored: false }, "metered"),
+	];
+	const changed = advisoryUpdate(suppressed.next, crossed, "budget");
+	assert.match(changed.message ?? "", /^Budget update: mistral metered changed from under cap to over cap\./);
+	assert.equal(changed.next.get("mistral metered"), "over cap");
+
+	// Recovery from initial cap unreadable to a confirmed state is reported once.
+	const unknownStart = advisoryStates([
+		providerStatus(base.providers[0], { spend: 0, source: "meter", observationIgnored: true, capUnknown: true }, "credits"),
+	]);
+	const recovered = advisoryUpdate(unknownStart, [initial[0]], "budget");
+	assert.match(recovered.message ?? "", /copilot credits changed from cap unreadable to over cap/);
+	assert.equal(recovered.next.get("copilot credits"), "over cap");
+
+	// A newly seen provider only announces if it is already past ok or exhausted.
+	const newOk = advisoryUpdate(new Map(), [initial[1]], "budget");
+	assert.equal(newOk.message, undefined);
+	assert.equal(newOk.next.get("mistral metered"), "under cap");
+	const newOver = advisoryUpdate(new Map(), [initial[0]], "budget");
+	assert.match(newOver.message ?? "", /copilot credits is over cap/);
 });

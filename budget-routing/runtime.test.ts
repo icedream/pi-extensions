@@ -1072,3 +1072,79 @@ test("an explicit projectToken that yields nothing is cap unknown, never fail-op
 		failing.restore();
 	}
 });
+
+test("before_agent_start pins sections.budget and sends a trailing update only on real changes", async () => {
+	const { pi, ctx, trace, restore } = await loadSeat({ seat: seatPayload(4000, 15000, 11000) });
+	try {
+		const before = pi.handlers.get("before_agent_start")?.[0];
+		const ev1: { systemPromptOptions: { sections?: Record<string, string> } } = { systemPromptOptions: {} };
+		const r1 = await before?.(ev1, ctx);
+		const pinned = ev1.systemPromptOptions.sections?.budget ?? "";
+		assert.match(pinned, /copilot credits, under cap/);
+		assert.equal(r1, undefined);
+
+		// A failed refresh while the previous seat figure is still fresh does not rewrite sections.budget or emit a prompt update.
+		globalThis.fetch = (async () => new Response("nope", { status: 500 })) as typeof fetch;
+		await (pi.commands.get("budget-seat") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+		const ev2: { systemPromptOptions: { sections?: Record<string, string> } } = { systemPromptOptions: {} };
+		const r2 = await before?.(ev2, ctx);
+		assert.equal(ev2.systemPromptOptions.sections?.budget, pinned);
+		assert.equal(r2, undefined);
+
+		// A confirmed tier change keeps sections.budget pinned and emits a trailing budget-update message.
+		globalThis.fetch = (async () => new Response(JSON.stringify(seatPayload(15500, 15000, 0)), { status: 200 })) as typeof fetch;
+		await (pi.commands.get("budget-seat") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+		const ev3: { systemPromptOptions: { sections?: Record<string, string> } } = { systemPromptOptions: {} };
+		const r3 = await before?.(ev3, ctx);
+		assert.equal(ev3.systemPromptOptions.sections?.budget, pinned);
+		assert.equal(r3?.message?.customType, "budget-update");
+		assert.equal(r3?.message?.display, false);
+		assert.match(r3?.message?.content ?? "", /copilot credits changed from under cap to over cap/);
+
+		// A subsequent failed refresh (with a confirmed over-cap figure) still enforces divert on tool_call without churning sections.budget.
+		globalThis.fetch = (async () => new Response("nope", { status: 500 })) as typeof fetch;
+		await (pi.commands.get("budget-seat") as { handler: (a: string, c: unknown) => Promise<void> }).handler("", ctx);
+		const ev3b: { systemPromptOptions: { sections?: Record<string, string> } } = { systemPromptOptions: {} };
+		const r3b = await before?.(ev3b, ctx);
+		assert.equal(ev3b.systemPromptOptions.sections?.budget, pinned);
+		assert.equal(r3b, undefined);
+		const blocked = await pi.handlers.get("tool_call")?.[0]({ toolName: "subagent", toolCallId: "c1", input: { agent: "worker", task: "x", model: "github-copilot/claude-sonnet-5.5" } }, ctx);
+		assert.equal(blocked?.block, true);
+
+		// Compaction clears the pin so the rebuilt prompt carries the new state directly.
+		await pi.handlers.get("session_compact")?.[0]({}, ctx);
+		const ev4: { systemPromptOptions: { sections?: Record<string, string> } } = { systemPromptOptions: {} };
+		const r4 = await before?.(ev4, ctx);
+		assert.match(ev4.systemPromptOptions.sections?.budget ?? "", /copilot credits, over cap/);
+		assert.equal(r4, undefined);
+		assert.ok(trace.notices.length >= 0);
+	} finally {
+		restore();
+	}
+});
+
+test("before_agent_start seeds sections.budget from a resumed session branch", async () => {
+	const { pi, ctx, restore } = await loadSeat({ seatShouldFail: true });
+	try {
+		await statusEventually(
+			{ notices: [], statuses: new Map(), compacts: 0, confirms: [] },
+			"budget-routing/github-copilot",
+			undefined,
+			100,
+		);
+		const existing =
+			'Budget: copilot credits, over cap. Call budget with action "models" for the price and headroom table before routing work to another model. strata/local is the last resort, not the default.';
+		const resumedCtx = {
+			...ctx,
+			sessionManager: {
+				getBranch: () => [{ type: "message", message: { role: "system", sections: { budget: `<budget>\n${existing}\n</budget>` } } }],
+			},
+		};
+		const ev: { systemPromptOptions: { sections?: Record<string, string> } } = { systemPromptOptions: {} };
+		const res = await pi.handlers.get("before_agent_start")?.[0](ev, resumedCtx);
+		assert.equal(ev.systemPromptOptions.sections?.budget, existing);
+		assert.equal(res, undefined);
+	} finally {
+		restore();
+	}
+});
