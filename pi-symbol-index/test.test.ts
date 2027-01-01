@@ -321,14 +321,40 @@ async function main(): Promise<void> {
     assert(add.enrichedAt === undefined, 'a build does not mark usages as resolved');
   });
 
+  await run('symbol_index_info returns a compact summary by default', async () => {
+    const { error, result } = await callTool('symbol_index_info', { name: 'Add' }, { cwd: TEST_ROOT });
+    assert(error === undefined, `symbol_index_info failed: ${error?.message}`);
+    const text = result.content[0].text as string;
+    const payload = JSON.parse(text);
+    const add = payload.symbols.find((s: any) => s.name === 'Add');
+    assert(add !== undefined, 'Add returned');
+    assert(add.functionBody === undefined, 'body is opt-in');
+    assert(add.usages === undefined, 'references are opt-in');
+    assert(add.incomingCalls === undefined && add.outgoingCalls === undefined, 'calls are opt-in');
+    assert(add.selection === undefined && add.enrichedAt === undefined, 'internal fields are omitted');
+    assertEq(text, JSON.stringify(payload), 'tool output is compact JSON');
+    const index = await readIndex(TEST_ROOT);
+    const stored = (index!.files['pkg/math/math.go'].symbols as any[]).find((s: any) => s.name === 'Add');
+    assert(stored.enrichedAt === undefined, 'summary does not resolve references');
+  });
+
+  await run('symbol_index_info includes bodies only on request', async () => {
+    const { error, result } = await callTool('symbol_index_info', { name: 'Add', body: true }, { cwd: TEST_ROOT });
+    assert(error === undefined, `symbol_index_info failed: ${error?.message}`);
+    const payload = JSON.parse(result.content[0].text);
+    assert(payload.symbols[0].functionBody.includes('func Add'), 'requested body is returned');
+    assert(payload.symbols[0].usages === undefined, 'references remain opt-in');
+  });
+
   // -- Test 6: usages come from symbol_index_info, resolved on demand --
   await run('symbol_index_info resolves usages through the language server', async () => {
-    const { error, result } = await callTool('symbol_index_info', { name: 'Add' }, { cwd: TEST_ROOT });
+    const { error, result } = await callTool('symbol_index_info', { name: 'Add', references: true }, { cwd: TEST_ROOT });
     assert(error === undefined, `symbol_index_info failed: ${error?.message}`);
     const payload = JSON.parse(result.content[0].text);
     const add = payload.symbols.find((s: any) => s.name === 'Add');
     assert(add !== undefined, 'Add returned');
     assert(payload.projectRoot === TEST_ROOT, `projectRoot is ${payload.projectRoot}`);
+    assert(add.functionBody === undefined, 'body remains opt-in');
     assert(add.usages.length > 0, `Add should have usages, got ${JSON.stringify(add.usages)} and notes ${JSON.stringify(payload.notes)}`);
     for (const usage of add.usages) {
       assert(usage.file.endsWith('main.go'), `Add usage file ${usage.file} does not end in main.go`);
@@ -338,10 +364,11 @@ async function main(): Promise<void> {
 
   // -- Test 7: call hierarchy comes from the same enrichment pass --
   await run('symbol_index_info resolves incoming calls', async () => {
-    const { error, result } = await callTool('symbol_index_info', { name: 'Multiply' }, { cwd: TEST_ROOT });
+    const { error, result } = await callTool('symbol_index_info', { name: 'Multiply', calls: true }, { cwd: TEST_ROOT });
     assert(error === undefined, `symbol_index_info failed: ${error?.message}`);
     const payload = JSON.parse(result.content[0].text);
     const mul = payload.symbols.find((s: any) => s.name === 'Multiply');
+    assert(mul.functionBody === undefined && mul.usages === undefined, 'unrequested payloads are omitted');
     assert(Array.isArray(mul.incomingCalls), 'incomingCalls is an array');
     const incomingFiles = mul.incomingCalls.map((c: any) => c.file);
     assert(incomingFiles.some((f: string) => f.includes('main.go')), `Multiply incoming calls should include main.go: ${JSON.stringify(incomingFiles)}`);
@@ -353,9 +380,9 @@ async function main(): Promise<void> {
     const cachedAdd = (before!.files['pkg/math/math.go'].symbols as any[]).find((s: any) => s.name === 'Add');
     assert(typeof cachedAdd.enrichedAt === 'string', 'Add carries enrichedAt after the lookup');
 
-    const { result } = await callTool('symbol_index_info', { name: 'Add' }, { cwd: TEST_ROOT });
+    const { result } = await callTool('symbol_index_info', { name: 'Add', references: true }, { cwd: TEST_ROOT });
     const payload = JSON.parse(result.content[0].text);
-    assert(payload.notes.every((n: string) => !n.includes('Resolved usages')), `second lookup should hit the cache: ${JSON.stringify(payload.notes)}`);
+    assert((payload.notes ?? []).every((n: string) => !n.includes('Resolved usages')), `second lookup should hit the cache: ${JSON.stringify(payload.notes)}`);
     assert(payload.symbols[0].usages.length > 0, 'cached usages still returned');
   });
 
@@ -431,6 +458,52 @@ async function main(): Promise<void> {
       }
     }
     assert(!anyUnknown, 'no unknown symbol kinds');
+  });
+
+  await run('symbol and block listings filter and paginate', async () => {
+    const first = await callTool('symbol_index_symbols', { kind: 'function', limit: 1 }, { cwd: TEST_ROOT });
+    assert(first.error === undefined, `symbol listing failed: ${first.error?.message}`);
+    const firstPayload = JSON.parse(first.result.content[0].text);
+    assertEq(firstPayload.symbols.length, 1, 'symbol page size');
+    assert(firstPayload.total >= 2, 'symbol listing has multiple functions');
+    assertEq(firstPayload.nextOffset, 1, 'symbol next offset');
+    const second = await callTool('symbol_index_symbols', { kind: 'function', limit: 1, offset: firstPayload.nextOffset }, { cwd: TEST_ROOT });
+    assert(second.error === undefined, `second symbol page failed: ${second.error?.message}`);
+    const secondPayload = JSON.parse(second.result.content[0].text);
+    assertEq(secondPayload.symbols.length, 1, 'second symbol page size');
+    assert(secondPayload.symbols[0].name !== firstPayload.symbols[0].name, 'pages contain different symbols');
+
+    const filtered = await callTool('symbol_index_symbols', { file: 'pkg/math/math.go', kind: 'function', query: 'add' }, { cwd: TEST_ROOT });
+    assert(filtered.error === undefined, `filtered symbol listing failed: ${filtered.error?.message}`);
+    const filteredPayload = JSON.parse(filtered.result.content[0].text);
+    assertEq(filteredPayload.total, 1, 'file, kind, and query filters combine');
+    assertEq(filteredPayload.symbols[0].name, 'Add', 'query finds Add');
+    assert(Array.isArray(filteredPayload.symbols[0].lineRange), 'symbol locations are returned');
+
+    const blocks = await callTool('symbol_index_list_blocks', { file: 'pkg/math/math.go', limit: 1 }, { cwd: TEST_ROOT });
+    assert(blocks.error === undefined, `block listing failed: ${blocks.error?.message}`);
+    const blockPayload = JSON.parse(blocks.result.content[0].text);
+    assertEq(blockPayload.blocks.length, 1, 'block page size');
+    assert(blockPayload.total >= 2, 'block listing has multiple blocks');
+    assertEq(blockPayload.nextOffset, 1, 'block next offset');
+    const nextBlocks = await callTool('symbol_index_list_blocks', { file: 'pkg/math/math.go', limit: 1, offset: blockPayload.nextOffset }, { cwd: TEST_ROOT });
+    assert(nextBlocks.error === undefined, `second block page failed: ${nextBlocks.error?.message}`);
+    const nextPayload = JSON.parse(nextBlocks.result.content[0].text);
+    assertEq(nextPayload.blocks.length, 1, 'second block page size');
+    assert(nextPayload.blocks[0].lineRange !== blockPayload.blocks[0].lineRange, 'pages contain different blocks');
+
+    const duplicates = await callTool('symbol_index_detect_duplicates', { limit: 1 }, { cwd: TEST_ROOT });
+    assert(duplicates.error === undefined, `duplicate listing failed: ${duplicates.error?.message}`);
+    const duplicateText = duplicates.result.content[0].text as string;
+    const duplicatePayload = JSON.parse(duplicateText);
+    assert(Array.isArray(duplicatePayload.duplicates), 'duplicate groups are returned');
+    assertEq(duplicateText, JSON.stringify(duplicatePayload), 'duplicate output is compact JSON');
+    for (const group of duplicatePayload.duplicates) {
+      assert(Array.isArray(group), 'duplicate group contains locations');
+      for (const location of group) {
+        assert(typeof location === 'string' && !/^[a-f0-9]{64}$/.test(location), 'internal hashes are omitted');
+      }
+    }
   });
 
   // -- Test 14: TypeScript index via compiler API --
@@ -832,7 +905,7 @@ async function testReplaceBlock() {
   try {
     const listed = await callTool('symbol_index_list_blocks', {}, { cwd: dir });
     assert(listed.error === undefined, `list_blocks failed: ${listed.error?.message}`);
-    const blocks = JSON.parse(listed.result.content[0].text);
+    const blocks = JSON.parse(listed.result.content[0].text).blocks;
     const block = blocks.find((entry: any) => entry.file === 'main.go');
     assert(block !== undefined, `main.go has a block: ${JSON.stringify(blocks)}`);
 

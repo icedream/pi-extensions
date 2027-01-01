@@ -21,6 +21,66 @@ export { loadTypeScriptModule } from "./typescript.ts";
 
 /** Lines of a symbol body returned by symbol_index_info before it truncates. */
 const MAX_BODY_LINES = 400;
+const DEFAULT_PAGE_SIZE = 100;
+const MAX_PAGE_SIZE = 500;
+
+interface PageParams {
+  limit?: number;
+  offset?: number;
+}
+
+interface Page<T> {
+  items: T[];
+  total: number;
+  nextOffset?: number;
+}
+
+function paginate<T>(items: T[], params: PageParams): Page<T> {
+  const limit = params.limit ?? DEFAULT_PAGE_SIZE;
+  const offset = params.offset ?? 0;
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) {
+    throw new Error(`limit must be an integer from 1 to ${MAX_PAGE_SIZE}.`);
+  }
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new Error("offset must be a non-negative integer.");
+  }
+  return {
+    items: items.slice(offset, offset + limit),
+    total: items.length,
+    ...(offset + limit < items.length ? { nextOffset: offset + limit } : {}),
+  };
+}
+
+function pagePayload<T>(key: string, page: Page<T>): Record<string, unknown> {
+  return {
+    [key]: page.items,
+    total: page.total,
+    ...(page.nextOffset === undefined ? {} : { nextOffset: page.nextOffset }),
+  };
+}
+
+interface InfoOptions {
+  body: boolean;
+  references: boolean;
+  calls: boolean;
+}
+
+function infoSymbol(symbol: IndexSymbol, options: InfoOptions): Record<string, unknown> {
+  const result: Record<string, unknown> = {
+    name: symbol.name,
+    kind: symbol.kind,
+    file: symbol.file,
+    lineRange: symbol.lineRange,
+  };
+  if (symbol.container !== undefined) result.container = symbol.container;
+  if (options.body && symbol.functionBody !== undefined) result.functionBody = symbol.functionBody;
+  if (options.references) result.usages = symbol.usages;
+  if (options.calls) {
+    result.incomingCalls = symbol.incomingCalls;
+    result.outgoingCalls = symbol.outgoingCalls;
+  }
+  return result;
+}
 
 /** The parts of a Pi context these tools use, so one helper serves both tool and command calls. */
 interface ToolCtx {
@@ -191,12 +251,12 @@ export default function (pi: ExtensionAPI): void {
   pi.registerTool({
     name: "symbol_index_build",
     label: "Build Symbol Index",
-    promptSnippet: "Force a full rebuild of the symbol index (optional; the other symbol_index tools refresh stale files themselves)",
+    promptSnippet: "Force a symbol index rebuild",
     promptGuidelines: [
-      "Only call symbol_index_build to force a full rebuild. The other symbol_index tools refresh stale files on their own, so do not call it before them.",
-      "The index root comes from the session directory. Pass target when the project is somewhere else.",
+      "Use symbol_index_build only to force a rebuild; other symbol_index tools refresh stale files automatically.",
+      "Pass target to symbol_index_build when the project is outside the session directory.",
     ],
-    description: "Force a full rebuild of the project symbol index. Optional: symbol_index_info, symbol_index_symbols, symbol_index_list_blocks, symbol_index_replace_block, and symbol_index_detect_duplicates already refresh stale files before they run. Returns what was indexed, which directories were skipped, and whether the run was cut short.",
+    description: "Rebuild the project symbol index and report coverage or failures.",
     parameters: Type.Object({
       target: Type.Optional(Type.String({ description: "Project directory to index. Defaults to the session directory, resolved to a marked project inside it." })),
     }),
@@ -211,19 +271,21 @@ export default function (pi: ExtensionAPI): void {
   pi.registerTool({
     name: "symbol_index_info",
     label: "Symbol Info",
-    promptSnippet: "Find where a function, method, type, or struct is defined, with its body, usages, and callers, by exact name. Prefer this over grep for symbol definitions.",
-    description: "Look up a code symbol by exact name in the symbol index. Returns every match with file, line range, container, functionBody, usages, and incoming/outgoing calls. Usages and calls are resolved through the language server on first lookup, so the call takes a few seconds; a match returned without them says why in notes. Use this instead of grep to find where a function, method, struct, class, or interface is defined, or what calls it. Pass 'file' to index one file on demand.",
+    promptSnippet: "Find symbol definitions by exact name; request bodies, references, or calls only when needed",
+    description: "Look up symbol definitions. Results are compact and paginated. Set body, references, or calls to include those payloads.",
     promptGuidelines: [
-      "To find where a function, method, or type is defined or called, call symbol_index_info before grep or reading whole files. Use grep only for non-symbol text such as strings, comments, and config keys.",
-      "Read a symbol's code from the functionBody field of symbol_index_info results instead of reading the whole file.",
-      "Pass the name exactly as the index stores it: Go methods are stored with their receiver, e.g. '(*Calculator).Run'. If a lookup returns no symbols, check the stored name with symbol_index_symbols, then fall back to grep.",
-      "Before changing a function or method, call symbol_index_info for its exact line range and usages. Usages can be incomplete, so grep for references before renaming or changing a signature.",
-      "If symbol_index_info reports no index, the language may be unsupported or its language server missing. Use grep and read instead.",
+      "Use symbol_index_info for symbol definitions. Use symbol_index_symbols to find names and locations first.",
+      "Set body, references, or calls on symbol_index_info only when those payloads are needed.",
     ],
     parameters: Type.Object({
       name: Type.String({ description: "Exact symbol name to look up." }),
       file: Type.Optional(Type.String({ description: "Optional file path to index on demand before the lookup." })),
       target: Type.Optional(Type.String({ description: "Project directory. Defaults to the session directory, resolved to a marked project inside it." })),
+      body: Type.Optional(Type.Boolean({ description: "Include functionBody." })),
+      references: Type.Optional(Type.Boolean({ description: "Resolve and include usages." })),
+      calls: Type.Optional(Type.Boolean({ description: "Resolve and include incoming and outgoing calls." })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE, description: "Maximum matches to return." })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Matches to skip." })),
     }),
     execute: async (_id, params, signal, _onUpdate, ctx) => withStatus(ctx, async () => {
       if (!params?.name) throw new Error("Missing name parameter.");
@@ -247,22 +309,40 @@ export default function (pi: ExtensionAPI): void {
             text: JSON.stringify({
               projectRoot: project.projectRoot,
               symbols: [],
+              total: 0,
               notes: [`No symbol named ${params.name} in ${Object.keys(index.files).length} indexed files. Check the stored name with symbol_index_symbols.`],
-            }, null, 2),
+            }),
           }],
           details: undefined,
         };
       }
 
-      const enrichment = await enrichSymbols(project, index, found, { signal });
-      await attachBodies(project.projectRoot, found);
-      const notes = [...enrichment.notes];
-      if (enrichment.resolved > 0) notes.unshift(`Resolved usages and calls for ${enrichment.resolved} symbol(s) through the language server.`);
+      const page = paginate(found, params ?? {});
+      const options: InfoOptions = {
+        body: params?.body === true,
+        references: params?.references === true,
+        calls: params?.calls === true,
+      };
+      let notes: string[] = [];
+      if (options.references || options.calls) {
+        const enrichment = await enrichSymbols(project, index, page.items, { signal });
+        notes = [...enrichment.notes];
+        if (enrichment.resolved > 0) notes.unshift(`Resolved usages and calls for ${enrichment.resolved} symbol(s) through the language server.`);
+      }
+      if (options.body) await attachBodies(project.projectRoot, page.items);
+      const visiblePage: Page<Record<string, unknown>> = {
+        ...page,
+        items: page.items.map((symbol) => infoSymbol(symbol, options)),
+      };
 
       return {
         content: [{
           type: "text" as const,
-          text: JSON.stringify({ projectRoot: project.projectRoot, symbols: found, notes }, null, 2),
+          text: JSON.stringify({
+            projectRoot: project.projectRoot,
+            ...pagePayload("symbols", visiblePage),
+            ...(notes.length > 0 ? { notes } : {}),
+          }),
         }],
         details: undefined,
       };
@@ -272,13 +352,18 @@ export default function (pi: ExtensionAPI): void {
   pi.registerTool({
     name: "symbol_index_symbols",
     label: "Project Symbols",
-    promptSnippet: "Overview of indexed type and function names, grouped by file (names only, no line numbers)",
+    promptSnippet: "List indexed symbols with locations, filters, and pagination",
     promptGuidelines: [
-      "Use symbol_index_symbols for a project overview, or to find which file holds a feature, before opening files. It lists names only, so use symbol_index_info for locations.",
+      "Use symbol_index_symbols to find symbol names and locations before reading source files.",
     ],
-    description: "List the project's indexed symbols grouped by file: type and struct names, and function and method names, per file. Use it for an overview of unfamiliar code or to find which file holds a feature. It has no line numbers; use symbol_index_info for locations and bodies.",
+    description: "List indexed symbols. Filter by file, kind, or name substring and paginate large results.",
     parameters: Type.Object({
       target: Type.Optional(Type.String({ description: "Project directory. Defaults to the session directory, resolved to a marked project inside it." })),
+      file: Type.Optional(Type.String({ description: "Optional exact project-relative file path." })),
+      kind: Type.Optional(Type.String({ description: "Optional symbol kind, such as function or struct." })),
+      query: Type.Optional(Type.String({ description: "Optional case-insensitive symbol name substring." })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE, description: "Maximum symbols to return." })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Symbols to skip." })),
     }),
     execute: async (_id, params, signal, _onUpdate, ctx) => withStatus(ctx, async () => {
       const { project } = await prepare(ctx, params?.target);
@@ -286,24 +371,36 @@ export default function (pi: ExtensionAPI): void {
       const index = await readIndex(project.projectRoot);
       if (!index) throw new Error(`No symbol index found for ${project.projectRoot}. Run symbol_index_build first.`);
 
-      const result = Object.keys(index.files).map((file) => ({
-        file,
-        symbolCount: index.files[file].symbols.length,
-        types: index.files[file].symbols.filter((s) => s.kind === "type" || s.kind === "struct" || s.kind === "class").map((s) => s.name),
-        functions: index.files[file].symbols.filter((s) => s.kind === "function" || s.kind === "method").map((s) => s.name),
-      }));
-      return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }], details: undefined };
+      const fileParam = params?.file ? normalizeFileParam(params.file, project.projectRoot) : undefined;
+      const kind = params?.kind?.trim().toLowerCase();
+      const query = params?.query?.trim().toLowerCase();
+      const symbols = Object.entries(index.files).flatMap(([file, entry]) =>
+        entry.symbols
+          .filter((symbol) =>
+            (!fileParam || file === fileParam) &&
+            (!kind || symbol.kind.toLowerCase() === kind) &&
+            (!query || symbol.name.toLowerCase().includes(query)),
+          )
+          .map((symbol) => ({
+            file,
+            name: symbol.name,
+            kind: symbol.kind,
+            lineRange: symbol.lineRange,
+          })),
+      );
+      const page = paginate(symbols, params ?? {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(pagePayload("symbols", page)) }], details: undefined };
     }),
   });
 
   pi.registerTool({
     name: "symbol_index_replace_block",
     label: "Replace Code Block",
-    promptSnippet: "Replace one indexed code block by its shortId (hash-checked). Get shortIds from symbol_index_list_blocks.",
-    description: 'Replace a code block by short hash prefix. No "oldText" required, the extension finds the block by hash. If the hash check fails (file was modified externally), the operation is refused to prevent desync.\n\nThe index refreshes itself before the replacement, so no build step is needed. Get shortIds from symbol_index_list_blocks.',
+    promptSnippet: "Replace a whole symbol block by its shortId",
+    description: "Replace a block by shortId after a hash check. The index refreshes automatically.",
     promptGuidelines: [
-      "Use symbol_index_list_blocks to get the shortId of the block to replace. Use symbol_index_replace_block when the change covers a whole symbol block. For small edits inside a block, use the edit tool.",
-      "A block is one symbol's full line range, so newText must be the complete replacement for that symbol, including its signature and closing lines.",
+      "Use symbol_index_list_blocks to get shortIds and symbol_index_replace_block for whole-block replacements.",
+      "Use edit for small changes; symbol_index_replace_block requires the complete replacement block.",
     ],
     parameters: Type.Object({
       file: Type.String({ description: "Filename of the file to replace." }),
@@ -380,14 +477,16 @@ export default function (pi: ExtensionAPI): void {
   pi.registerTool({
     name: "symbol_index_list_blocks",
     label: "List Blocks",
-    promptSnippet: "List editable code blocks (symbols) in a file with their shortIds, the input for symbol_index_replace_block",
+    promptSnippet: "List editable blocks with shortIds, file filtering, and pagination",
     promptGuidelines: [
-      "Pass a file to symbol_index_list_blocks to get that file's shortIds instead of listing every block in the project.",
+      "Use symbol_index_list_blocks with file to find block shortIds for symbol_index_replace_block.",
     ],
-    description: "List all editable code blocks (symbols) in a file, or in all files, with their line ranges and short hash IDs. Use it to get the shortId for symbol_index_replace_block. The index refreshes itself, so no build step is needed.",
+    description: "List editable code blocks with line ranges and shortIds. Results are paginated.",
     parameters: Type.Object({
       file: Type.Optional(Type.String({ description: "Optional file path to filter blocks." })),
       target: Type.Optional(Type.String({ description: "Project directory. Defaults to the session directory, resolved to a marked project inside it." })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE, description: "Maximum blocks to return." })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Blocks to skip." })),
     }),
     execute: async (_id, params, signal, _onUpdate, ctx) => withStatus(ctx, async () => {
       const { project } = await prepare(ctx, params?.target);
@@ -397,18 +496,21 @@ export default function (pi: ExtensionAPI): void {
       const file = params?.file ? normalizeFileParam(params.file, project.projectRoot) : undefined;
       const blocks = file ? index.blocks.filter((b) => b.file === file) : index.blocks;
       const visible = blocks.map((b) => ({ file: b.file, lineRange: `${b.startLine}-${b.endLine}`, shortId: b.shortId }));
-      return { content: [{ type: "text" as const, text: JSON.stringify(visible, null, 2) }], details: undefined };
+      const page = paginate(visible, params ?? {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(pagePayload("blocks", page)) }], details: undefined };
     }),
   });
 
   pi.registerTool({
     name: "symbol_index_detect_duplicates",
     label: "Detect Duplicate Code Blocks",
-    promptSnippet: "Find identical code blocks across the project (likely copy-pasted code)",
-    description: "Find code blocks that have identical full SHA256 hashes across the project. These are likely copied code. The index refreshes itself, so no build step is needed.",
+    promptSnippet: "Find duplicate code blocks and their locations",
+    description: "Find blocks with identical content hashes. Returns locations only, with pagination.",
     parameters: Type.Object({
       file: Type.Optional(Type.String({ description: "Optional file path to limit search." })),
       target: Type.Optional(Type.String({ description: "Project directory. Defaults to the session directory, resolved to a marked project inside it." })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE, description: "Maximum duplicate groups to return." })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Duplicate groups to skip." })),
     }),
     execute: async (_id, params, signal, _onUpdate, ctx) => withStatus(ctx, async () => {
       const { project } = await prepare(ctx, params?.target);
@@ -425,8 +527,9 @@ export default function (pi: ExtensionAPI): void {
         group.push(`${block.file}:${block.startLine}-${block.endLine}`);
         groups.set(block.hash, group);
       }
-      const duplicates = [...groups.entries()].filter(([, locations]) => locations.length > 1);
-      return { content: [{ type: "text" as const, text: JSON.stringify(duplicates, null, 2) }], details: undefined };
+      const duplicates = [...groups.values()].filter((locations) => locations.length > 1);
+      const page = paginate(duplicates, params ?? {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(pagePayload("duplicates", page)) }], details: undefined };
     }),
   });
 

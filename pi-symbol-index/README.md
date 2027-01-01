@@ -24,34 +24,27 @@ Builds the symbol index by:
 
 The result names the root that was indexed, the symbol and file counts, the directories the walk skipped, and whether a limit stopped it early.
 
-### `symbol_index_info(name, file?, target?)`
+### `symbol_index_info(name, file?, target?, body?, references?, calls?, limit?, offset?)`
 
-Looks up a symbol across the project. Returns each match with:
-- File location and line range
-- Container type and the function body
-- Usages (where it's referenced)
-- Call hierarchy (incoming/outgoing calls)
+Looks up a symbol across the project. The default response contains only the name, kind, file, line range, and optional container. Set `body: true` to include `functionBody`, `references: true` to include `usages`, or `calls: true` to include incoming and outgoing calls. References and calls are resolved through the language server only when requested, then cached in the index. The identifier position comes from the server's `selectionRange`, so a multi-line signature is not a problem.
 
-Usages and calls are resolved through the language server on the first lookup and then cached in the index, so the first call takes a few seconds and later ones do not. The identifier position comes from the server's `selectionRange`, so a multi-line signature is not a problem.
+### `symbol_index_symbols(target?, file?, kind?, query?, limit?, offset?)`
 
-### `symbol_index_symbols(target?)`
-
-Shows a high-level summary of:
-- Files scanned
-- Symbol counts by file
-- Types and functions found
+Lists indexed symbols as entries with `file`, `name`, `kind`, and `lineRange`. Filter by an exact file path, a symbol kind, or a case-insensitive name substring.
 
 ### `symbol_index_replace_block(file, shortId, newText)`
 
 Replace a code block by short hash ID. No `oldText` required, the extension finds the block by hash. If the hash check fails (file was modified externally), the operation is refused to prevent desync.
 
-### `symbol_index_list_blocks(file?, target?)`
+### `symbol_index_list_blocks(file?, target?, limit?, offset?)`
 
-Lists all editable blocks in a file (or all files) with their short hash IDs.
+Lists editable blocks in a file (or all files) with their line ranges and short hash IDs.
 
-### `symbol_index_detect_duplicates(file?, target?)`
+### `symbol_index_detect_duplicates(file?, target?, limit?, offset?)`
 
-Finds blocks whose full content hash is identical, which is the copy-paste fingerprint.
+Finds blocks whose full content hash is identical. The response contains location groups, not the internal hashes.
+
+Info, symbol, block, and duplicate results use compact JSON. Paginated results contain the requested array, `total`, and `nextOffset` when another page remains. `limit` defaults to 100 and is capped at 500; `offset` defaults to 0. `total` counts all matches after filtering.
 
 ## Which project is indexed
 
