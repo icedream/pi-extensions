@@ -66,7 +66,7 @@ const FALLBACK_CONFIG: Config = {
       symbolKindMap: { function: "function", method: "method", struct: "struct", enum: "enum", enum_variant: "enum_variant", constant: "constant", trait: "interface", module: "module", type_parameter: "type_parameter", macro_rules: "macro" },
     },
     python: {
-      server: "pyright", args: ["--stdio"],
+      server: "pyright-langserver", args: ["--stdio"],
       detect: ["pyproject.toml", "setup.py", "setup.cfg", "Pipfile"], extensions: [".py", ".pyi"], roots: [],
       symbolKindMap: { function: "function", method: "method", class: "class", module: "module", constant: "constant", variable: "variable", parameter: "parameter", property: "property" },
     },

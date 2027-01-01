@@ -7,6 +7,7 @@
 
 import extensionDefault, { buildIndex, readIndex, INDEX_DIR, crc32, toBase36, symbolNameMatches, findIdentifierColumn, loadTypeScriptModule } from './index.ts';
 import { ensureIndex } from './build.ts';
+import { loadConfig } from './config.ts';
 import { detectProject } from './project.ts';
 import { AbortedError } from './lsp.ts';
 import fs from 'node:fs/promises';
@@ -476,6 +477,7 @@ async function main(): Promise<void> {
     assert('go' in config.languages, 'go config present');
     assertEq(config.languages.go.roots, ['go.mod'], 'go declares its nested module marker');
   });
+  await run('Python uses the Pyright language server executable', testPythonLanguageServerConfig);
 
   // -- Test 18: per-file mtime tracking --
   await run('per-file mtime tracking', testPerFileMtime);
@@ -556,6 +558,21 @@ async function testFindIdentifierColumn() {
   assertEq(findIdentifierColumn('func Run() {', 'Run'), 5, 'plain function name');
   assertEq(findIdentifierColumn('func RunAll() {', 'Run'), -1, 'longer word is not a match');
   assertEq(findIdentifierColumn('func (r *Runner) Stop() {', 'Run'), -1, 'receiver prefix is not a match');
+}
+
+async function testPythonLanguageServerConfig() {
+  const shipped = await loadConfig(__dirname);
+  assertEq(shipped.languages.python.server, 'pyright-langserver', 'shipped Python server');
+  assertEq(shipped.languages.python.args, ['--stdio'], 'shipped Python args');
+
+  const fallbackDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sym_test_python_config_'));
+  try {
+    const fallback = await loadConfig(fallbackDir);
+    assertEq(fallback.languages.python.server, 'pyright-langserver', 'fallback Python server');
+    assertEq(fallback.languages.python.args, ['--stdio'], 'fallback Python args');
+  } finally {
+    await fs.rm(fallbackDir, { recursive: true, force: true });
+  }
 }
 
 // Test 21: an explicit build of an unsupported directory must not report success

@@ -40,7 +40,7 @@
       }
     },
     "python": {
-      "server": "pyright",
+      "server": "pyright-langserver",
       "args": ["--stdio"],
       "detect": ["pyproject.toml", "setup.py", "setup.cfg", "Pipfile"],
       "extensions": [".py", ".pyi"],
